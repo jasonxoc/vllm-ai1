@@ -1,0 +1,159 @@
+From 4b8835c6b8c4fa6ba7de491205269813eef1f9b4 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Fri, 13 Nov 2026 07:02:43 +0000
+Subject: [PATCH] [Spec Decode] Mistral Large 3 / Small 4 EAGLE under pipeline
+ parallel
+
+EagleMistralLarge3 asserted PP world size 1. Under PP the drafter runs on
+the last stage, where four things broke:
+
+- DeepseekV2Model.forward takes its input from intermediate tensors on
+  every rank but the first, so the drafter runs its layers itself there.
+- The drafter checkpoint has no embedding and borrows the target's, which
+  the target built only on the first stage. The drafter now declares
+  has_own_embed_tokens = False, so spec_decode_needs_target_embed keeps a
+  copy on the last stage (DeepseekV2Model now honours it) and
+  maybe_share_target_embed shares it.
+- Draft layers were numbered after this stage's layer count, reusing a
+  target layer index on the last stage; number them after all layers.
+- The drafter overwrites vllm_config.model_config with the draft config,
+  so the loader's PP weight filter (patch 0003, D3) took the drafter for
+  the target and applied VLLM_PP_LAYER_PARTITION to its 2 layers. D3 now
+  takes the target from speculative_config.target_model_config.
+
+PP=1 behaviour is unchanged.
+---
+ .../model_loader/default_loader.py            | 11 ++++-
+ vllm/model_executor/models/deepseek_v2.py     |  3 +-
+ .../models/mistral_large_3_eagle.py           | 48 +++++++++++++++----
+ 3 files changed, 51 insertions(+), 11 deletions(-)
+
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index a6382f81f0..9be27fd375 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -471,7 +471,16 @@ class DefaultModelLoader(BaseModelLoader):
+         # VLLM_PP_LAYER_PARTITION=24,24 get_pp_indices raises (sum 48 != 5), without
+         # it the last stage would silently skip the drafter's layers 0-2. MTP drafts
+         # live in the target checkpoint and keep the filter.
+-        _d3_target = get_current_vllm_config().model_config
++        # Prefer the speculative config's record of the target: some drafters
++        # (EagleMistralLarge3) overwrite vllm_config.model_config with the draft
++        # config in __init__, so the current config no longer names the target.
++        _d3_vllm_config = get_current_vllm_config()
++        _d3_spec = _d3_vllm_config.speculative_config
++        _d3_target = (
++            _d3_spec.target_model_config
++            if _d3_spec is not None and _d3_spec.target_model_config is not None
++            else _d3_vllm_config.model_config
++        )
+         if (
+             _d3_target is not None
+             and model_config is not _d3_target
+diff --git a/vllm/model_executor/models/deepseek_v2.py b/vllm/model_executor/models/deepseek_v2.py
+index 81d390187f..d37de55b46 100644
+--- a/vllm/model_executor/models/deepseek_v2.py
++++ b/vllm/model_executor/models/deepseek_v2.py
+@@ -127,6 +127,7 @@ from .utils import (
+     make_empty_intermediate_tensors_factory,
+     make_layers,
+     maybe_prefix,
++    spec_decode_needs_target_embed,
+ )
+ 
+ logger = init_logger(__name__)
+@@ -1460,7 +1461,7 @@ class DeepseekV2Model(nn.Module):
+             else None
+         )
+ 
+-        if get_pp_group().is_first_rank:
++        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+             self.embed_tokens = VocabParallelEmbedding(
+                 config.vocab_size,
+                 self.hidden_size,
+diff --git a/vllm/model_executor/models/mistral_large_3_eagle.py b/vllm/model_executor/models/mistral_large_3_eagle.py
+index d42bee6bb2..459554483a 100644
+--- a/vllm/model_executor/models/mistral_large_3_eagle.py
++++ b/vllm/model_executor/models/mistral_large_3_eagle.py
+@@ -21,6 +21,7 @@ from vllm.model_executor.models.deepseek_v2 import (
+     DeepseekV2DecoderLayer,
+     DeepseekV2Model,
+     DeepseekV2MoE,
++    _get_llama_4_scaling,
+ )
+ from vllm.model_executor.models.mistral_large_3 import MistralLarge3ForCausalLM
+ 
+@@ -66,7 +67,7 @@ class EagleMistralLarge3Model(DeepseekV2Model):
+ 
+         self.vocab_size = config.vocab_size
+ 
+-        assert get_pp_group().world_size == 1
++        # PP>1 is fine: the drafter runs whole on the last stage (see forward).
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
+@@ -127,11 +128,34 @@ class EagleMistralLarge3Model(DeepseekV2Model):
+         if inputs_embeds is None:
+             inputs_embeds = self.embed_input_ids(input_ids)
+         inputs_embeds = self.fc(torch.cat((inputs_embeds, hidden_states), dim=-1))
+-        output = super().forward(
+-            input_ids, positions, intermediate_tensors=None, inputs_embeds=inputs_embeds
+-        )
+-        assert isinstance(output, torch.Tensor)
+-        return output
++        if get_pp_group().is_first_rank:
++            output = super().forward(
++                input_ids,
++                positions,
++                intermediate_tensors=None,
++                inputs_embeds=inputs_embeds,
++            )
++            assert isinstance(output, torch.Tensor)
++            return output
++        # PP>1: the drafter runs on the last stage, where DeepseekV2Model.forward
++        # would read its input from intermediate tensors. Run the layers here.
++        llama_4_scaling = None
++        scaling_config = getattr(self.config, "llama_4_scaling", None)
++        if scaling_config is not None:
++            llama_4_scaling = _get_llama_4_scaling(
++                original_max_position_embeddings=scaling_config[
++                    "original_max_position_embeddings"
++                ],
++                scaling_beta=scaling_config["beta"],
++                positions=positions,
++            )
++        hidden_states, residual = inputs_embeds, None
++        for layer in self.layers:
++            hidden_states, residual = layer(
++                positions, hidden_states, residual, llama_4_scaling
++            )
++        hidden_states, _ = self.norm(hidden_states, residual)
++        return hidden_states
+ 
+ 
+ class EagleMistralLarge3ForCausalLM(
+@@ -145,12 +169,18 @@ class EagleMistralLarge3ForCausalLM(
+         },
+     )
+ 
++    # The checkpoint has no embedding: always borrow the target's. Declaring
++    # the flag makes the target keep its embedding on the last PP stage
++    # (spec_decode_needs_target_embed) and maybe_share_target_embed share it.
++    has_own_embed_tokens = False
++
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         speculative_config = vllm_config.speculative_config
+         assert speculative_config is not None
+-        target_layer_num = vllm_config.model_config.get_num_layers(
+-            vllm_config.parallel_config
+-        )
++        # Number the draft layers after ALL target layers, not this stage's
++        # count (get_num_layers), which under PP would reuse a target layer
++        # index on the last stage. Same value when PP=1.
++        target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
+         vllm_config.model_config = speculative_config.draft_model_config
+         # draft model quantization config may differ from target model
+         self.quant_config = VllmConfig.get_quantization_config(
+-- 
+2.43.0
+
