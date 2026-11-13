@@ -1,0 +1,194 @@
+From 74bd97ede150b1eb37140f61e9a083471b966f66 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 12/14] [Scheduler] Spec-decode padding, Mamba-aligned splits,
+ mixed prefill cap
+
+C2 VLLM_SPEC_PAD_NEW_REQS, C5 split on the Mamba block grid,
+D2 VLLM_MIXED_PREFILL_CHUNK bounded prefill beside running decodes.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/v1/core/sched/scheduler.py | 84 +++++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index a3fa39bb7..32c45ae16 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os as _d2_os  # Asgard patch D2
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+ from dataclasses import replace
+ from typing import Any
++import os as _c2_os  # Asgard patch C2
+ 
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import KVEventsConfig, VllmConfig
+@@ -82,6 +84,28 @@ from vllm.v1.utils import record_function_or_nullcontext
+ 
+ logger = init_logger(__name__)
+ 
++# Asgard patch C2: VLLM_SPEC_PAD_NEW_REQS = auto (default) | 1 (stock) | 0 (never pad).
++_C2_PAD_MODE = _c2_os.environ.get("VLLM_SPEC_PAD_NEW_REQS", "auto").strip().lower() or "auto"
++
++
++def _c2_spec_pad_allowed(num_computed_tokens: int, has_mamba_layers: bool) -> bool:
++    """Asgard patch C2: whether a request with one token left may be padded to 1 + k.
++
++    A fresh prompt on a hybrid model has no recurrent state; padded, it would run
++    the spec-decode kernels from an uninitialised state slot.
++    """
++    if _C2_PAD_MODE == "1":
++        return True
++    if _C2_PAD_MODE == "0":
++        return False
++    if has_mamba_layers and num_computed_tokens == 0:
++        logger.info_once(
++            "Asgard C2: not padding fresh one-token prompts to the spec-decode "
++            "shape on this hybrid model (VLLM_SPEC_PAD_NEW_REQS=1 restores stock)."
++        )
++        return False
++    return True
++
+ 
+ class Scheduler(SchedulerInterface):
+     def __init__(
+@@ -407,6 +431,12 @@ class Scheduler(SchedulerInterface):
+         )
+ 
+         self.has_mamba_layers = kv_cache_config.has_mamba_layers
++        # Asgard patch D2 (from AlexBrandes/vllm 31208d203): bounded prefill beside running decodes.
++        self.mixed_prefill_chunk = int(_d2_os.environ.get("VLLM_MIXED_PREFILL_CHUNK", "0") or 0)
++        self.step_prefill_cap = 0
++        self.step_prefill_left: int | None = None
++        if self.mixed_prefill_chunk:
++            logger.info("D2 mixed-step prefill cap: %d tokens", self.mixed_prefill_chunk)
+         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+         self.need_mamba_block_aligned_split = (
+             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
+@@ -556,6 +586,25 @@ class Scheduler(SchedulerInterface):
+             return num_new_tokens
+ 
+         block_size = self.cache_config.block_size
++        # Asgard patch C5 (xris99 c407051): the split must follow the Mamba block grid.
++        c5_mamba_bs = self.cache_config.mamba_block_size
++        if c5_mamba_bs and c5_mamba_bs != block_size:
++            if __import__("os").environ.get("VLLM_MAMBA_SPLIT_USE_MAMBA_BS", "0") == "1":
++                logger.info_once(
++                    "Asgard C5: mamba aligned split uses mamba_block_size=%d "
++                    "instead of block_size=%d",
++                    c5_mamba_bs,
++                    block_size,
++                )
++                block_size = c5_mamba_bs
++            else:
++                logger.warning_once(
++                    "Asgard C5: block_size=%d != mamba_block_size=%d; prefill chunks "
++                    "end off the Mamba block grid (set VLLM_MAMBA_SPLIT_USE_MAMBA_BS=1 "
++                    "for xris99's fix)",
++                    block_size,
++                    c5_mamba_bs,
++                )
+         # The last block-aligned position whose state can be cached. With
+         # Eagle, FullAttn prunes the last matching block, so back off one
+         # block to avoid a Mamba cache miss.
+@@ -600,6 +649,8 @@ class Scheduler(SchedulerInterface):
+             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
+             if long_prefill_threshold > 0:
+                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
++            if self.step_prefill_left is not None:  # Asgard patch D2
++                max_prefill_tokens = min(max_prefill_tokens, self.step_prefill_cap)
+             aligned_end = end // block_size * block_size
+             if aligned_end > start or block_size <= max_prefill_tokens:
+                 end = aligned_end
+@@ -758,6 +809,21 @@ class Scheduler(SchedulerInterface):
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        # Asgard patch D2: budget prefill on every step while a decoder is running. Under PP a decoder skips
++        # steps, but the step in between still delays it, so the budget keys on decoders existing.
++        self.step_prefill_left = None
++        self.step_prefill_cap = 0
++        if self.mixed_prefill_chunk and any(not r.is_prefill_chunk for r in self.running):
++            awaiting = (
++                sum(1 for r in self.running if r.is_prefill_chunk)
++                + len(self.waiting)
++                + len(self.skipped_waiting)
++            )
++            self.step_prefill_left = min(
++                self.mixed_prefill_chunk * max(1, awaiting),
++                max(self.cache_config.block_size, self.mixed_prefill_chunk),
++            )
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -811,6 +877,10 @@ class Scheduler(SchedulerInterface):
+             )
+             if 0 < long_prefill_token_threshold < num_new_tokens:
+                 num_new_tokens = long_prefill_token_threshold
++            d2_prefill = self.step_prefill_left is not None and request.is_prefill_chunk  # Asgard patch D2
++            if d2_prefill:
++                self.step_prefill_cap = self.step_prefill_left
++                num_new_tokens = min(num_new_tokens, self.step_prefill_left)
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
+@@ -973,6 +1043,8 @@ class Scheduler(SchedulerInterface):
+             num_scheduled_tokens[request_id] = num_new_tokens
+             token_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
++            if d2_prefill:  # Asgard patch D2
++                self.step_prefill_left = max(0, self.step_prefill_left - num_new_tokens)
+             req_index += 1
+             drafts_needed = drafts_needed or not self._drafts_unused(
+                 request, request.num_computed_tokens, num_new_tokens
+@@ -1282,6 +1354,7 @@ class Scheduler(SchedulerInterface):
+                 duplicate_encoder_inputs = []
+                 new_encoder_compute_budget = encoder_compute_budget
+                 pad_spec_decode = False
++                d2_prefill = False  # Asgard patch D2
+ 
+                 # SWA bounded replay: recompute the tail of the hit without
+                 # rewriting its cached KV. An async load replays once the KV
+@@ -1333,6 +1406,9 @@ class Scheduler(SchedulerInterface):
+                         and num_new_tokens == 1
+                         and not prefill_scheduled
+                         and (scheduled_running_reqs or num_computed_tokens > 0)
++                        and _c2_spec_pad_allowed(  # Asgard patch C2
++                            num_computed_tokens, self.has_mamba_layers
++                        )
+                     ):
+                         padded_num_tokens = 1 + self.num_spec_tokens
+                         # Pad only when there is room for the sampled token(s).
+@@ -1350,6 +1426,12 @@ class Scheduler(SchedulerInterface):
+ 
+                     if 0 < long_prefill_token_threshold < num_new_tokens:
+                         num_new_tokens = long_prefill_token_threshold
++                    d2_prefill = self.step_prefill_left is not None and not pad_spec_decode  # Asgard patch D2
++                    if d2_prefill:
++                        self.step_prefill_cap = self.step_prefill_left
++                        num_new_tokens = min(num_new_tokens, self.step_prefill_left)
++                        if num_new_tokens == 0:
++                            break
+ 
+                     # chunked prefill has to be enabled explicitly to allow
+                     # pooling requests to be chunked
+@@ -1597,6 +1679,8 @@ class Scheduler(SchedulerInterface):
+                 num_scheduled_tokens[request_id] = num_new_tokens
+                 token_budget -= num_new_tokens
+                 input_budget -= num_new_tokens + draft_slots
++                if d2_prefill:  # Asgard patch D2
++                    self.step_prefill_left = max(0, self.step_prefill_left - num_new_tokens)
+                 request.status = RequestStatus.RUNNING
+                 request.num_computed_tokens = num_computed_tokens
+                 self._set_kv_fetch_stage(request, None)
+-- 
+2.43.0
+

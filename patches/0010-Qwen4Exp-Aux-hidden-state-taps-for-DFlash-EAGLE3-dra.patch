@@ -1,0 +1,284 @@
+From 435627a872d89504a783129f8a8268a01193549e Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 10/14] [Qwen4Exp] Aux hidden-state taps for DFlash/EAGLE3
+ drafters
+
+Expose completed outputs of selected layers, carried across PP stages in
+IntermediateTensors, keep embed_tokens on the last PP rank for the
+drafter, and allow method=dflash (D3/D3b).
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/model_executor/models/config.py  |   2 +
+ vllm/models/qwen4_exp/nvidia/model.py | 167 +++++++++++++++++++++++++-
+ 2 files changed, 165 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index fb00c9fa0..e186f86ba 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1364,10 +1364,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+         if multimodal_config is not None and multimodal_config.language_model_only:
+             _strip_qwen4_exp_mrope(vllm_config.model_config)
+         spec_config = vllm_config.speculative_config
++        # Asgard patch D3b: DFlash2 runs on the qwen4_exp aux-hidden-state tap (patch D3)
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",
+         }:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 33ad428a6..3fb72a64d 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -95,6 +95,36 @@ from .qsa import Qwen4ExpQSAAttention
+ # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
+ _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+ 
++# Asgard patch D3: DFlash2 target-feature tap (aux hidden states for EAGLE3/DFlash drafters).
++# incoai/Qwen3.8-Flash-Next-DFlash2 was trained (its SGLang capture patch) on the COMPLETED outputs
++# of zero-based layers [5,15,25,35,45], each averaged over the hc_count hyper-connection streams.
++# vLLM hands them over as aux layers L = id + 1 ("input to layer L"; get_eagle3_aux_layers_from_config
++# adds the +1), so the tap fires after layer L - 1. Inactive - no extra op, unchanged return values -
++# unless set_aux_hidden_state_layers() ran (eagle3/dflash/dspark/extract_hidden_states only).
++import os as _d3_os
++
++from vllm.logger import init_logger as _d3_init_logger
++from vllm.model_executor.models.interfaces import (
++    EagleModelMixin as _D3EagleModelMixin,
++)
++from vllm.model_executor.models.interfaces import (
++    SupportsEagle3 as _D3SupportsEagle3,
++)
++
++_d3_logger = _d3_init_logger(__name__)
++# Diagnostic only: "pending" taps the pre-combine residual the loop carries between layers instead
++# of the completed layer output. Default "completed" = the SGLang capture the drafter was trained on.
++_D3_TAP_MODE = _d3_os.environ.get("VLLM_D3_TAP", "completed").strip() or "completed"
++if _D3_TAP_MODE not in ("completed", "pending"):
++    raise ValueError(f"VLLM_D3_TAP must be completed|pending, got {_D3_TAP_MODE!r}")
++
++
++def _d3_hc_mean(
++    hidden_states: torch.Tensor, hc_count: int, hidden_size: int
++) -> torch.Tensor:
++    """[T, hc_count*H] (HC outer, H inner) -> [T, H]; same op as the SGLang capture."""
++    return hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)
++
+ 
+ def without_modelopt_fp4(
+     quant_config: QuantizationConfig | None,
+@@ -430,8 +460,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, _D3EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
++    # Asgard patch D3: aux hidden states cross PP stages in IntermediateTensors slots.
++    supports_aux_hidden_states_over_pp = True
++    _d3_embed_loaded = False
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+@@ -464,12 +497,24 @@ class Qwen4ExpModel(nn.Module):
+         else:
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+-        if get_pp_group().is_first_rank:
++        # Asgard patch D3: a DFlash/EAGLE drafter on the last PP stage shares
++        # the target embedding, so keep it there as well.
++        spec_config = vllm_config.speculative_config
++        drafter_shares_embed = spec_config is not None and spec_config.method in (
++            "eagle",
++            "eagle3",
++            "dflash",
++        )
++        if get_pp_group().is_first_rank or (
++            drafter_shares_embed and get_pp_group().is_last_rank
++        ):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
++        # PATCH (abliteration): buffer on the model itself - for text embeddings.
++        abliteration.register(self, config.hidden_size, vllm_config.model_config.dtype)
+ 
+         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
+             layer_idx = extract_layer_index(prefix)
+@@ -531,8 +576,84 @@ class Qwen4ExpModel(nn.Module):
+         else:
+             self._mtp_hidden_buffer = None
+ 
++    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        # Asgard patch D3: validate, then the stock EagleModelMixin bookkeeping (sorted ids,
++        # PP slot base = taps of earlier stages, upstream slot count on the last stage).
++        layers = tuple(sorted({int(x) for x in layers}))
++        num_layers = self.config.num_hidden_layers
++        bad = [x for x in layers if not 0 <= x <= num_layers]
++        if bad:
++            raise ValueError(
++                f"Asgard patch D3: aux hidden state layers {bad} are outside "
++                f"[0, {num_layers}] for this {num_layers}-layer Qwen4Exp model"
++            )
++        _D3EagleModelMixin._set_aux_hidden_state_layers(self, layers)
++        pp = get_pp_group()
++        local = [
++            x
++            for x in layers
++            if (x == self.start_layer and pp.is_first_rank)
++            or self.start_layer < x <= self.end_layer
++        ]
++        _d3_logger.info(
++            "Asgard patch D3: DFlash2 tap active (VLLM_D3_TAP=%s): aux layers %s = "
++            "completed outputs of layers %s, mean over hc_count=%d streams -> [T, %d] "
++            "each; PP rank %d/%d owns layers %d..%d, taps here %s, upstream slots %d, "
++            "slot base %d",
++            _D3_TAP_MODE,
++            list(layers),
++            [x - 1 for x in layers],
++            self.config.hc_count,
++            self.config.hidden_size,
++            pp.rank_in_group,
++            pp.world_size,
++            self.start_layer,
++            self.end_layer - 1,
++            local,
++            self._aux_upstream_total_cached,
++            self._aux_slot_base_cached,
++        )
++        if pp.world_size > 1 and pp.is_last_rank:
++            if self._d3_embed_loaded:
++                _d3_logger.info(
++                    "Asgard patch D3: target embed_tokens is loaded on the last PP "
++                    "rank (the DFlash drafter shares it)"
++                )
++            else:
++                _d3_logger.warning(
++                    "Asgard patch D3: could NOT confirm that the target embed_tokens "
++                    "was loaded on the last PP rank; a drafter sharing it would read "
++                    "uninitialized embeddings (acceptance ~1)"
++                )
++
++    def _d3_tap(
++        self,
++        layer: nn.Module,
++        hidden_states: torch.Tensor,
++        block_output: torch.Tensor | None,
++        injection: torch.Tensor | None,
++    ) -> torch.Tensor:
++        """Asgard patch D3: completed output of ``layer``, mean over the HC streams.
++
++        The loop delays each layer's final residual combine into the next layer's
++        fused combine+norm, so ``hidden_states`` is the pre-combine residual while
++        ``block_output`` is pending. ``hc_combine`` does the same fp32 math and
++        bf16 rounding as the residual that fused kernel materializes, so the tap
++        sees exactly the tensor the next layer consumes. Side tensor only.
++        """
++        if block_output is not None and _D3_TAP_MODE == "completed":
++            hidden_states = layer.mlp_hyper_connection.combine(
++                hidden_states, block_output, injection
++            )
++        return _d3_hc_mean(hidden_states, self.config.hc_count, self.config.hidden_size)
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+-        return self.embed_tokens(input_ids)
++        # PATCH (abliteration): embed_tokens rows write into the residual. The projection
++        # runs BEFORE the multimodal merge (images are left untouched)
++        # and BEFORE the repeat under hc_count - that is, along hidden_size.
++        return abliteration.project_(
++            self.embed_tokens(input_ids), self._abliteration_r
++        )
+ 
+     @staticmethod
+     def _start_layer_ple_prefetch(
+@@ -585,6 +706,23 @@ class Qwen4ExpModel(nn.Module):
+             hidden_states = intermediate_tensors["hidden_states"]
+ 
+         full_num_tokens = positions.shape[-1]
++        # Asgard patch D3: aux taps (empty tuple unless set_aux_hidden_state_layers ran).
++        d3_layers = self.aux_hidden_state_layers
++        d3_aux: list[torch.Tensor] = []
++        d3_remote_aux = (
++            self.collect_remote_aux_hidden_states(intermediate_tensors)
++            if d3_layers
++            else []
++        )
++        if (
++            d3_layers
++            and get_pp_group().is_first_rank
++            and self.start_layer in d3_layers
++        ):
++            d3_aux.append(
++                _d3_hc_mean(hidden_states, self.config.hc_count, self.config.hidden_size)
++            )
++
+         block_output = None
+         injection = None
+         last_layer = None
+@@ -640,6 +778,11 @@ class Qwen4ExpModel(nn.Module):
+                 block_output = None
+                 injection = None
+                 hidden_states = hidden_states + deepstack_embed
++            if d3_layers and layer_idx + 1 in d3_layers:
++                # Asgard patch D3: completed output of layer_idx (aux id layer_idx + 1).
++                d3_aux.append(
++                    self._d3_tap(layer, hidden_states, block_output, injection)
++                )
+ 
+         if not get_pp_group().is_last_rank:
+             # PP transports one tensor, not the delayed HC tuple. Materialize
+@@ -648,7 +791,13 @@ class Qwen4ExpModel(nn.Module):
+                 hidden_states = last_layer.mlp_hyper_connection.combine(
+                     hidden_states, block_output, injection
+                 )
+-            return IntermediateTensors({"hidden_states": hidden_states})
++            # Asgard patch D3: + aux_hidden_states_<base+i> slots ({} when untapped).
++            return IntermediateTensors(
++                {
++                    "hidden_states": hidden_states,
++                    **self.pack_local_aux_hidden_states(d3_aux),
++                }
++            )
+ 
+         # The final mixer consumes the last pending combine and returns both
+         # the sampled single stream and the materialized multi-stream state.
+@@ -681,6 +830,13 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if d3_layers:
++            # Asgard patch D3: the MRV2 runner expects (hidden_states, aux list)
++            # whenever aux outputs are on; earlier stages' taps first (layer order).
++            if self.use_hc_sequence_parallel:
++                # Taps were taken on the local token shard.
++                d3_aux = [sp_all_gather(t)[:full_num_tokens] for t in d3_aux]
++            return sample_hidden_states, d3_remote_aux + d3_aux
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -724,6 +880,8 @@ class Qwen4ExpModel(nn.Module):
+             weights,
+             mapper=mapper,
+         )
++        # Asgard patch D3: the last PP rank shares this embedding with a DFlash drafter.
++        self._d3_embed_loaded = self._d3_embed_loaded or "embed_tokens.weight" in loaded
+         return loaded
+ 
+ 
+@@ -734,6 +892,7 @@ class Qwen4ExpForCausalLM(
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
++    _D3SupportsEagle3,  # Asgard patch D3
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+ ):
+-- 
+2.43.0
+

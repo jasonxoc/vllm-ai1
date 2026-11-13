@@ -1,0 +1,39 @@
+diff --git a/patches/apply.sh b/patches/apply.sh
+old mode 100644
+new mode 100755
+index 6479f51..f0147b8
+--- a/patches/apply.sh
++++ b/patches/apply.sh
+@@ -15,7 +15,7 @@
+ set -uo pipefail
+ 
+ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-ROOT="${1:-/srv/llm/src/vllm-a5a30471ff2bb7f0824f2da10e358af98d304472}"
++ROOT="${1:-/home/jason/vllm-qfn/src}"
+ CMD=install
+ [ "${2:-}" = "--check" ] && CMD=check
+ [ "${1:-}" = "--check" ] && { CMD=check; ROOT="${2:-.}"; }
+@@ -47,4 +47,4 @@ if [ -n "$failed" ]; then
+   exit 1
+ fi
+ echo "== all patches are $([ "$CMD" = check ] && echo 'present' || echo 'in place')"
+-echo "   verify the result against ../manifest/files.sha256"
+\ No newline at end of file
++echo "   verify the result against ../manifest/files.sha256"
+diff --git a/serve/serve.sh b/serve/serve.sh
+index ee998f2..7a01fa6 100644
+--- a/serve/serve.sh
++++ b/serve/serve.sh
+@@ -108,6 +108,9 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+ export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
+ export VLLM_USE_BREAKABLE_CUDAGRAPH="$VLLM_USE_BREAKABLE_CUDAGRAPH"
+ export VLLM_WORKER_MULTIPROC_METHOD=spawn
++# Mandatory on the Samsung sm80 bin: expandable segments are an independent
++# Xid-31 trigger there (the Hynix recipe wants :True; do not copy it here).
++export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
+ 
+ # --- speculative decoding (MTP). MTP_MODEL points at a separate draft model
+ # when the MTP head is not part of the main checkpoint; the number is the count
+diff --git a/verify.sh b/verify.sh
+old mode 100644
+new mode 100755

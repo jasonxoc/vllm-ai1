@@ -1,0 +1,190 @@
+From e3ba15e2d15f5044921aa6f0bddf65c567033610 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:49 +0000
+Subject: [PATCH 06/14] [Quant] AutoRound/GPTQ MoE routing fixes
+
+moe_wna16 reads modules_to_not_convert from config.json; INC resolves
+per-expert extra_config entries for RoutedExperts (ignoring siblings such
+as the router gate); MTP draft remaps extra_config layer ids; PLE stays
+unquantized under MoeWNA16.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/models/qwen4_exp/test_config.py         | 28 +++++++++++++++++++
+ tests/quantization/test_auto_round.py         | 24 ++++++++++++++++
+ .../layers/quantization/inc/config_parser.py  | 23 +++++++++++----
+ .../layers/quantization/moe_wna16.py          |  6 +++-
+ .../qwen4_exp/common/ngram_embedding.py       |  8 ++++++
+ vllm/models/qwen4_exp/nvidia/mtp.py           |  5 ++++
+ 6 files changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/tests/models/qwen4_exp/test_config.py b/tests/models/qwen4_exp/test_config.py
+index f9bbadf59..af2e97057 100644
+--- a/tests/models/qwen4_exp/test_config.py
++++ b/tests/models/qwen4_exp/test_config.py
+@@ -242,6 +242,34 @@ def test_qwen4_exp_mtp_override_sets_draft_config(
+     assert draft_config.n_predict == 1
+ 
+ 
++def test_qwen4_exp_mtp_preserves_autoround_projection_format(monkeypatch):
++    from vllm.model_executor.layers.linear import LinearBase
++    from vllm.model_executor.layers.quantization.inc import INCConfig
++    from vllm.models.qwen4_exp.nvidia import mtp
++
++    quant = INCConfig(
++        weight_bits=2,
++        group_size=64,
++        block_name_to_quantize=["model.layers"],
++        extra_config={
++            f"mtp.layers.0.self_attn.{name}_proj": {"bits": 8, "group_size": 128}
++            for name in ("q", "k", "v")
++        },
++    )
++    config = SimpleNamespace(
++        speculative_config=SimpleNamespace(draft_model_config=object()),
++    )
++    monkeypatch.setattr(mtp, "get_draft_quant_config", lambda _: quant)
++    monkeypatch.setattr(
++        mtp, "replace", lambda *args, **kwargs: SimpleNamespace(**kwargs)
++    )
++    draft = mtp._make_draft_vllm_config(config, 48, 1)
++    layer = object.__new__(LinearBase)
++    assert draft.quant_config.get_layer_config(
++        layer, "mtp.layers.48.self_attn.qkv_proj"
++    ) == (8, 128, True)
++
++
+ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
+     model_state = object.__new__(Qwen4ExpModelState)
+     model_state.uses_ngram_embedding = True
+diff --git a/tests/quantization/test_auto_round.py b/tests/quantization/test_auto_round.py
+index 961f48396..89f77d442 100644
+--- a/tests/quantization/test_auto_round.py
++++ b/tests/quantization/test_auto_round.py
+@@ -413,6 +413,30 @@ def test_inc_get_quant_method_unquantized_routed_experts_with_model_prefix(
+     assert method.moe_config is None
+ 
+ 
++@pytest.mark.parametrize("bits", [3, 4])
++def test_inc_routed_experts_respects_per_expert_overrides(bits):
++    """Mixed-bit checkpoints describe individual experts under RoutedExperts."""
++    config = make_config(
++        weight_bits=2,
++        group_size=64,
++        block_name_to_quantize=["model.layers"],
++        extra_config={
++            f"mtp.layers.48.mlp.experts.{i}.{projection}": {
++                "bits": bits,
++                "group_size": 128,
++            }
++            for i in range(2)
++            for projection in ("gate_proj", "up_proj", "down_proj")
++        },
++    )
++    layer = object.__new__(RoutedExperts)
++    assert config.get_layer_config(layer, "mtp.layers.48.mlp.experts") == (
++        bits,
++        128,
++        True,
++    )
++
++
+ def test_inc_get_quant_method_unknown_layer_with_model_prefix_returns_none() -> None:
+     """`model.`-prefixed extra_config entries return None for unhandled
+     layer types (non-Linear, non-MoE)."""
+diff --git a/vllm/model_executor/layers/quantization/inc/config_parser.py b/vllm/model_executor/layers/quantization/inc/config_parser.py
+index ce3e99bb8..2e07b4665 100644
+--- a/vllm/model_executor/layers/quantization/inc/config_parser.py
++++ b/vllm/model_executor/layers/quantization/inc/config_parser.py
+@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
+ 
+ import regex as re
+ 
++from vllm.model_executor.layers.fused_moe import RoutedExperts
+ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+ 
+ if TYPE_CHECKING:
+@@ -175,12 +176,22 @@ class INCConfigParser:
+                 for name in self._config.block_name_to_quantize
+             )
+ 
+-        if self._config.extra_config and "fusedmoe" in layer.__class__.__name__.lower():
+-            moe_configs = [
+-                get_config(name, quantized)
+-                for name in self._config.extra_config
+-                if name.startswith(layer_name)
+-            ]
++        if self._config.extra_config and (
++            isinstance(layer, RoutedExperts)
++            or "fusedmoe" in layer.__class__.__name__.lower()
++        ):
++            if isinstance(layer, RoutedExperts):
++                # Only per-expert entries; siblings such as the router gate
++                # share the prefix but do not describe the experts.
++                expert_key = re.compile(rf"{re.escape(layer_name)}\.(experts\.)?\d+\.")
++                moe_names = [
++                    n for n in self._config.extra_config if expert_key.match(n)
++                ]
++            else:
++                moe_names = [
++                    n for n in self._config.extra_config if n.startswith(layer_name)
++                ]
++            moe_configs = [get_config(name, quantized) for name in moe_names]
+             if moe_configs:
+                 if len(set(moe_configs)) == 1:
+                     return moe_configs[0]
+diff --git a/vllm/model_executor/layers/quantization/moe_wna16.py b/vllm/model_executor/layers/quantization/moe_wna16.py
+index 2ebb4f71f..ecdbb0c27 100644
+--- a/vllm/model_executor/layers/quantization/moe_wna16.py
++++ b/vllm/model_executor/layers/quantization/moe_wna16.py
+@@ -122,7 +122,11 @@ class MoeWNA16Config(QuantizationConfig):
+         lm_head_quantized = cls.get_from_keys_or(config, ["lm_head"], default=False)
+         if linear_quant_method == "gptq":
+             has_zp = not cls.get_from_keys(config, ["sym"])
+-            modules_to_not_convert = []
++            # PATCH: AutoRound-GPTQ checkpoints quantize the experts only;
++            # without the attention/norm list they would go to AutoGPTQ and fail.
++            modules_to_not_convert = cls.get_from_keys_or(
++                config, ["modules_to_not_convert"], None
++            )
+         elif linear_quant_method in ("awq", "awq_marlin"):
+             has_zp = cls.get_from_keys(config, ["zero_point"])
+             modules_to_not_convert = cls.get_from_keys_or(
+diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
+index 39684d004..c360c50ea 100644
+--- a/vllm/models/qwen4_exp/common/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
+@@ -206,6 +206,14 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
+             )
+         if quant_config is None:
+             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
++        # PATCH: moe_wna16 (AutoRound GPTQ experts) leaves the PLE table
++        # on disk (FP8), so the embedding parameter must stay bf16-meta.
++        from vllm.model_executor.layers.quantization.moe_wna16 import (
++            MoeWNA16Config,
++        )
++
++        if isinstance(quant_config, MoeWNA16Config):
++            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+         if isinstance(quant_config, ModelOptQuantConfigBase):
+             if quant_config.is_layer_excluded(prefix):
+                 return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index 45e576311..bda927a4e 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -167,6 +167,11 @@ def _make_draft_vllm_config(
+                     }
+                 )
+             )
++        extra_config = getattr(draft_quant_config, "extra_config", None)
++        if extra_config:
++            draft_quant_config.extra_config = _remap_quantized_layers(
++                extra_config, mtp_start_layer_idx
++            )
+ 
+     draft_vllm_config = replace(
+         vllm_config,
+-- 
+2.43.0
+

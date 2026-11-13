@@ -1,0 +1,14 @@
+# Rebuilt from BASE + patches/
+/src/
+# Recreated with uv (requirements.lock)
+/.venv/
+/.venv.old/
+/.uv-cache/
+/tools/
+# Third-party clones, listed in SOURCES (recipe's local edits: local/recipe-local.patch)
+/recipe/
+/templates/repo/
+/asgard/
+/iiusi0n/
+*.log
+__pycache__/

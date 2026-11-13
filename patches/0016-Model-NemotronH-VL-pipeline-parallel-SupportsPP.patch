@@ -1,0 +1,68 @@
+diff --git a/vllm/model_executor/model_loader/ep_weight_filter.py b/vllm/model_executor/model_loader/ep_weight_filter.py
+index 1ef3ed148..b0cab89d6 100644
+--- a/vllm/model_executor/model_loader/ep_weight_filter.py
++++ b/vllm/model_executor/model_loader/ep_weight_filter.py
+@@ -22,6 +22,8 @@ _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
+ # and PLE sub-modules all carry it, which is what makes pipeline
+ # filtering possible (see compute_local_layer_ids).
+ _LAYER_ID_RE = re.compile(r"\.layers\.(\d+)\.")
++# MTP tensors: ``mtp.*``, or nested like ``language_model.mtp.*`` in VL checkpoints.
++_MTP_RE = re.compile(r"(?:^|\.)mtp\.")
+ 
+ 
+ def parse_expert_id(weight_name: str) -> int | None:
+@@ -156,7 +158,7 @@ def should_skip_weight(
+     by construction one the local model would never consume.
+     """
+     if local_layers is not None:
+-        if weight_name.startswith("mtp."):
++        if _MTP_RE.search(weight_name):
+             if not local_layers.owns_mtp:
+                 return True
+         else:
+diff --git a/vllm/model_executor/models/nano_nemotron_vl.py b/vllm/model_executor/models/nano_nemotron_vl.py
+index a4d90f1e5..395b4b9b5 100644
+--- a/vllm/model_executor/models/nano_nemotron_vl.py
++++ b/vllm/model_executor/models/nano_nemotron_vl.py
+@@ -39,6 +39,7 @@ from vllm.model_executor.models.interfaces import (
+     SupportsLoRA,
+     SupportsMultiModal,
+     SupportsMultiModalPruning,
++    SupportsPP,
+     SupportsReplaySSM,
+ )
+ from vllm.model_executor.models.module_mapping import MultiModelKeys
+@@ -935,6 +936,7 @@ class NemotronH_Nano_VL_V2(
+     SupportsMultiModal,
+     SupportsMultiModalPruning,
+     SupportsLoRA,
++    SupportsPP,
+     SupportsReplaySSM,
+ ):
+     supports_mm_device_do_normalize = True
+@@ -992,6 +994,11 @@ class NemotronH_Nano_VL_V2(
+                 hf_config=config.text_config,
+                 prefix=maybe_prefix(prefix, "language_model"),
+             )
++        # Pipeline parallel: forward() already passes intermediate_tensors through to the
++        # language model (NemotronHForCausalLM supports PP); the runner also needs this factory.
++        self.make_empty_intermediate_tensors = (
++            self.language_model.make_empty_intermediate_tensors
++        )
+         llm_dtype = self.language_model.config.dtype
+         assert isinstance(llm_dtype, torch.dtype)
+         self.llm_dtype = llm_dtype
+@@ -1631,7 +1638,12 @@ class NemotronH_Nano_VL_V2(
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+         mm_config = self.model_config.multimodal_config
+         assert mm_config is not None
+-        load_multimodal_weights = not all(
++        # Encoders run on the first PP stage only; later stages hold
++        # parameterless StageMissingLayer stand-ins for the towers, mlp1 and
++        # vision_final_layernorm (see _mark_tower_model), so skip their weights.
++        from vllm.distributed import get_pp_group
++
++        load_multimodal_weights = get_pp_group().is_first_rank and not all(
+             mm_config.get_limit_per_prompt(modality) == 0
+             for modality in ("image", "video", "audio")
+         )

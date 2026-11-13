@@ -1,0 +1,78 @@
+From 62014121d6049ae5b6a01d56ce31627f01f01a63 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 04/14] [Qwen4Exp] Allow PP>1 with PLE when placement is valid
+
+Replace the PP=1 refusal with a placement check (rank 0 owns every PLE
+layer) and skip the PLE layer's KV tensor, which has no KV cache group
+under PP>1 (vllm#54709).
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/models/qwen4_exp/nvidia/model_state.py | 26 +++++++++++++++++++++
+ vllm/v1/worker/utils.py                     | 12 ++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
+index 520d258b2..60454e485 100644
+--- a/vllm/models/qwen4_exp/nvidia/model_state.py
++++ b/vllm/models/qwen4_exp/nvidia/model_state.py
+@@ -38,6 +38,32 @@ class Qwen4ExpModelState(MambaHybridModelState):
+             self.ngram_eos_token_id = 0
+             return
+ 
++        # PATCH (vllm#54709): the check is on PLACEMENT, not on PP>1 itself.
++        # Here pp_group is already initialized, so the rank is known.
++        from vllm.distributed import get_pp_group
++        from vllm.distributed.utils import get_pp_indices
++
++        if vllm_config.parallel_config.pipeline_parallel_size > 1:
++            _pp_size = vllm_config.parallel_config.pipeline_parallel_size
++            _pp_rank = get_pp_group().rank_in_group
++            _num_layers = int(config.num_hidden_layers)
++            _start, _end = get_pp_indices(_num_layers, _pp_rank, _pp_size)
++            _ple_idx = sorted(int(i) for i in config.ple_layer_ids)
++            _here = [i for i in _ple_idx if _start <= i < _end]
++            if _pp_rank == 0 and len(_here) != len(_ple_idx):
++                raise RuntimeError(
++                    f"Qwen4Exp PLE layers {sorted(set(_ple_idx) - set(_here))} "
++                    f"fall outside pipeline rank 0 (layers {_start}..{_end - 1}). "
++                    f"Give rank 0 more layers via VLLM_PP_LAYER_PARTITION, "
++                    f"or run with PP=1."
++                )
++            if _pp_rank != 0 and _here:
++                raise RuntimeError(
++                    f"Qwen4Exp PLE layers {_here} landed on pipeline rank "
++                    f"{_pp_rank} (layers {_start}..{_end - 1}), but PLE must "
++                    f"live on rank 0. Adjust VLLM_PP_LAYER_PARTITION."
++                )
++
+         self.ngram_context_len = int(config.ngram_size) - 1
+         if self.ngram_context_len <= 0:
+             raise ValueError("N-gram embedding requires context length >= 1.")
+diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
+index 544c200da..344a82ca3 100644
+--- a/vllm/v1/worker/utils.py
++++ b/vllm/v1/worker/utils.py
+@@ -583,6 +583,18 @@ def allocate_kv_cache(
+ 
+     kv_caches: dict[str, torch.Tensor] = {}
+     for tensor in kv_cache_config.kv_cache_tensors:
++        # PATCH (vllm#54709): under PP>1 the PLE layer has a KV tensor but no
++        # kv_cache_group. It holds no KV cache, so skip it.
++        layer_name = tensor.layers[0]
++        if not any(
++            layer_name in group.layer_names
++            for group in kv_cache_config.kv_cache_groups
++        ):
++            logger.debug(
++                "KV: skip tensor for layer %r - not in any kv_cache_group",
++                layer_name,
++            )
++            continue
+         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+         if not spec.has_layer_views:
+             kv_caches.update((name, buf) for name in tensor.layers)
+-- 
+2.43.0
+

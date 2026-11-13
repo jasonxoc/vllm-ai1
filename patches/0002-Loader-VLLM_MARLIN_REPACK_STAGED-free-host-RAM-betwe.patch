@@ -1,0 +1,59 @@
+From f55e7806a196a5b2317cec44c2f6f04f29d241b2 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 02/14] [Loader] VLLM_MARLIN_REPACK_STAGED: free host RAM
+ between modules
+
+Collect garbage and empty the allocator cache between quantized modules
+during process_weights_after_loading so a 32 GiB host can repack a
+176 GB checkpoint.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/envs.py                              | 4 ++++
+ vllm/model_executor/model_loader/utils.py | 7 +++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 2b701409d..b6031910e 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -193,6 +193,7 @@ if TYPE_CHECKING:
+     VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
+     VLLM_RAY_EXTRA_ENV_VARS_TO_COPY: str = ""
+     VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
++    VLLM_MARLIN_REPACK_STAGED: bool = False
+     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
+     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
+     VLLM_HUMMING_USE_F16_ACCUM: bool = False
+@@ -1627,6 +1628,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_MODEL_REDIRECT_PATH": lambda: os.environ.get(
+         "VLLM_MODEL_REDIRECT_PATH", None
+     ),
++    "VLLM_MARLIN_REPACK_STAGED": lambda: (
++        os.environ.get("VLLM_MARLIN_REPACK_STAGED") == "1"
++    ),
+     # Whether to use atomicAdd reduce in gptq/awq marlin kernel.
+     "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
+         os.environ.get("VLLM_MARLIN_USE_ATOMIC_ADD", "0") == "1"
+diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
+index d713f03c7..4f462b928 100644
+--- a/vllm/model_executor/model_loader/utils.py
++++ b/vllm/model_executor/model_loader/utils.py
+@@ -207,6 +207,13 @@ def process_weights_after_loading(
+             # Repacking transients above can leave large amounts of memory in
+             # the caching allocator, which starves the OS on UMA devices.
+             release_device_memory_under_pressure(target_device)
++            # Staged repack: force GC between layers to free CPU RAM
++            # (critical for systems with 32GB RAM loading 176GB models).
++            if envs.VLLM_MARLIN_REPACK_STAGED:
++                import gc
++                gc.collect()
++                if hasattr(torch.cuda, 'empty_cache'):
++                    torch.cuda.empty_cache()
+ 
+     finalize_model_weights(model, target_device)
+ 
+-- 
+2.43.0
+
