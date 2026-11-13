@@ -7,7 +7,7 @@ running on two CMP 170HX cards (sm_80).
 | Path | What it is |
 |---|---|
 | `BASE` | upstream vLLM commit that the patches apply to |
-| `patches/` | every source change, applied in order (0001 to 0017) |
+| `patches/` | every source change, applied in order (0001 to 0018) |
 | `requirements.lock` | exact Python packages in `.venv` (`uv pip freeze`, vLLM itself excluded) |
 | `SOURCES` | third-party repos to clone, each with the commit it's pinned to |
 | `local/recipe-local.patch` | local edits to the `recipe/` clone (`vllm-swift15` runs `recipe/serve/serve.sh`) |
@@ -24,7 +24,7 @@ cd ~/vllm
 git clone https://github.com/vllm-project/vllm src
 git -C src checkout -b local-patches "$(cat BASE)"
 for p in patches/*.patch; do git -C src apply --index "$PWD/$p"; done
-git -C src commit -qm "ai1 patches 0001-0017"
+git -C src commit -qm "ai1 patches 0001-0018"
 
 # 2. venv: precompiled CUDA extensions for BASE, then the pinned packages
 uv venv .venv -p 3.12
