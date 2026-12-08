@@ -1,0 +1,47 @@
+From 34f3f69ee0629235ba2e4edc9fa5a75c3db66d59 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Tue, 8 Dec 2026 17:50:52 +0000
+Subject: [PATCH] [sm80] FP8 MoE Marlin: use compiled repack, opt-in torch
+ fallback
+
+The CPU torch fallback from patch 0001 repacked every FP8 MoE expert on the CPU (~3.5 min for Qwen4-35B-A3B FP8). Pass allow_torch_fallback=False like the FP4 MoE path; VLLM_FP8_MOE_MARLIN_TORCH_REPACK=1 restores it. Compiled and fallback repacks are bit-identical (local/check_fp8_moe_repack.py).
+---
+ .../layers/quantization/utils/marlin_utils_fp8.py  | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
+index c0073caa79..4083889e6d 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ 
++import os
++
+ import torch
+ 
+ import vllm._custom_ops as ops
+@@ -249,8 +251,18 @@ def prepare_fp8_moe_layer_for_marlin(
+             qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
+             qweight = qweight.T.contiguous()
+ 
++            # Compiled repack, like the FP4 MoE path: the CPU torch fallback
++            # takes ~3.5 min on Qwen4-35B-A3B FP8 (40 layers of experts).
++            # VLLM_FP8_MOE_MARLIN_TORCH_REPACK=1 brings the fallback back.
+             marlin_qweight = ops.gptq_marlin_repack(
+-                b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=8
++                b_q_weight=qweight,
++                size_k=size_k,
++                size_n=size_n,
++                num_bits=8,
++                allow_torch_fallback=os.environ.get(
++                    "VLLM_FP8_MOE_MARLIN_TORCH_REPACK"
++                )
++                == "1",
+             )
+             tensor_list.append(marlin_qweight)
+ 
+-- 
+2.43.0
+
