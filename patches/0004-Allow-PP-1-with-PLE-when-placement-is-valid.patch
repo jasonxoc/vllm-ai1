@@ -1,7 +1,7 @@
-From 62014121d6049ae5b6a01d56ce31627f01f01a63 Mon Sep 17 00:00:00 2001
+From ae7603a00f3a6fc32a8e66206f48d6a4885e19d5 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 04/14] [Qwen4Exp] Allow PP>1 with PLE when placement is valid
+Subject: [PATCH 04/19] Allow PP>1 with PLE when placement is valid
 
 Replace the PP=1 refusal with a placement check (rank 0 owns every PLE
 layer) and skip the PLE layer's KV tensor, which has no KV cache group
@@ -14,7 +14,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 38 insertions(+)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
-index 520d258b2..60454e485 100644
+index 7c8dbfa2f7..4959e23224 100644
 --- a/vllm/models/qwen4_exp/nvidia/model_state.py
 +++ b/vllm/models/qwen4_exp/nvidia/model_state.py
 @@ -38,6 +38,32 @@ class Qwen4ExpModelState(MambaHybridModelState):
@@ -51,10 +51,10 @@ index 520d258b2..60454e485 100644
          if self.ngram_context_len <= 0:
              raise ValueError("N-gram embedding requires context length >= 1.")
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index 544c200da..344a82ca3 100644
+index 072ddc4cae..ad0408c955 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
-@@ -583,6 +583,18 @@ def allocate_kv_cache(
+@@ -625,6 +625,18 @@ def allocate_kv_cache(
  
      kv_caches: dict[str, torch.Tensor] = {}
      for tensor in kv_cache_config.kv_cache_tensors:

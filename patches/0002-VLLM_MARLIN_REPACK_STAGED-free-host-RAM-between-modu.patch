@@ -1,8 +1,8 @@
-From f55e7806a196a5b2317cec44c2f6f04f29d241b2 Mon Sep 17 00:00:00 2001
+From d68f00e12257782e5f8159af74a6890229d939f2 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 02/14] [Loader] VLLM_MARLIN_REPACK_STAGED: free host RAM
- between modules
+Subject: [PATCH 02/19] VLLM_MARLIN_REPACK_STAGED: free host RAM between
+ modules
 
 Collect garbage and empty the allocator cache between quantized modules
 during process_weights_after_loading so a 32 GiB host can repack a
@@ -15,10 +15,10 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 11 insertions(+)
 
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 2b701409d..b6031910e 100644
+index aa087c9325..30a3d2be39 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -193,6 +193,7 @@ if TYPE_CHECKING:
+@@ -206,6 +206,7 @@ if TYPE_CHECKING:
      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
      VLLM_RAY_EXTRA_ENV_VARS_TO_COPY: str = ""
      VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
@@ -26,7 +26,7 @@ index 2b701409d..b6031910e 100644
      VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_USE_F16_ACCUM: bool = False
-@@ -1627,6 +1628,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1686,6 +1687,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_MODEL_REDIRECT_PATH": lambda: os.environ.get(
          "VLLM_MODEL_REDIRECT_PATH", None
      ),
@@ -37,10 +37,10 @@ index 2b701409d..b6031910e 100644
      "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
          os.environ.get("VLLM_MARLIN_USE_ATOMIC_ADD", "0") == "1"
 diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
-index d713f03c7..4f462b928 100644
+index 2f3125a7ce..59bd1ccea7 100644
 --- a/vllm/model_executor/model_loader/utils.py
 +++ b/vllm/model_executor/model_loader/utils.py
-@@ -207,6 +207,13 @@ def process_weights_after_loading(
+@@ -209,6 +209,13 @@ def process_weights_after_loading(
              # Repacking transients above can leave large amounts of memory in
              # the caching allocator, which starves the OS on UMA devices.
              release_device_memory_under_pressure(target_device)

@@ -1,8 +1,7 @@
-From 4b8835c6b8c4fa6ba7de491205269813eef1f9b4 Mon Sep 17 00:00:00 2001
+From d33018b4250e109f1a525a07e70e14f267a1d204 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:02:43 +0000
-Subject: [PATCH] [Spec Decode] Mistral Large 3 / Small 4 EAGLE under pipeline
- parallel
+Subject: [PATCH 17/19] Mistral Large 3 / Small 4 EAGLE under pipeline parallel
 
 EagleMistralLarge3 asserted PP world size 1. Under PP the drafter runs on
 the last stage, where four things broke:
@@ -23,16 +22,16 @@ the last stage, where four things broke:
 
 PP=1 behaviour is unchanged.
 ---
- .../model_loader/default_loader.py            | 11 ++++-
+ .../model_loader/default_loader.py            | 11 +++-
  vllm/model_executor/models/deepseek_v2.py     |  3 +-
- .../models/mistral_large_3_eagle.py           | 48 +++++++++++++++----
- 3 files changed, 51 insertions(+), 11 deletions(-)
+ .../models/mistral_large_3_eagle.py           | 51 +++++++++++++++----
+ 3 files changed, 53 insertions(+), 12 deletions(-)
 
 diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
-index a6382f81f0..9be27fd375 100644
+index e3e419aed3..6c9ff90c56 100644
 --- a/vllm/model_executor/model_loader/default_loader.py
 +++ b/vllm/model_executor/model_loader/default_loader.py
-@@ -471,7 +471,16 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -502,7 +502,16 @@ class DefaultModelLoader(BaseModelLoader):
          # VLLM_PP_LAYER_PARTITION=24,24 get_pp_indices raises (sum 48 != 5), without
          # it the last stage would silently skip the drafter's layers 0-2. MTP drafts
          # live in the target checkpoint and keep the filter.
@@ -51,10 +50,10 @@ index a6382f81f0..9be27fd375 100644
              _d3_target is not None
              and model_config is not _d3_target
 diff --git a/vllm/model_executor/models/deepseek_v2.py b/vllm/model_executor/models/deepseek_v2.py
-index 81d390187f..d37de55b46 100644
+index 1fa978943c..69a5fe4a20 100644
 --- a/vllm/model_executor/models/deepseek_v2.py
 +++ b/vllm/model_executor/models/deepseek_v2.py
-@@ -127,6 +127,7 @@ from .utils import (
+@@ -130,6 +130,7 @@ from .utils import (
      make_empty_intermediate_tensors_factory,
      make_layers,
      maybe_prefix,
@@ -62,7 +61,7 @@ index 81d390187f..d37de55b46 100644
  )
  
  logger = init_logger(__name__)
-@@ -1460,7 +1461,7 @@ class DeepseekV2Model(nn.Module):
+@@ -1395,7 +1396,7 @@ class DeepseekV2Model(nn.Module):
              else None
          )
  
@@ -72,10 +71,19 @@ index 81d390187f..d37de55b46 100644
                  config.vocab_size,
                  self.hidden_size,
 diff --git a/vllm/model_executor/models/mistral_large_3_eagle.py b/vllm/model_executor/models/mistral_large_3_eagle.py
-index d42bee6bb2..459554483a 100644
+index 6267f02957..94491f393f 100644
 --- a/vllm/model_executor/models/mistral_large_3_eagle.py
 +++ b/vllm/model_executor/models/mistral_large_3_eagle.py
-@@ -21,6 +21,7 @@ from vllm.model_executor.models.deepseek_v2 import (
+@@ -12,7 +12,7 @@ import torch.nn as nn
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig, replace, set_current_vllm_config
+-from vllm.distributed.parallel_state import in_single_pp_stage
++from vllm.distributed.parallel_state import get_pp_group
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import RowParallelLinear
+ from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+@@ -20,6 +20,7 @@ from vllm.model_executor.models.deepseek_v2 import (
      DeepseekV2DecoderLayer,
      DeepseekV2Model,
      DeepseekV2MoE,
@@ -83,16 +91,17 @@ index d42bee6bb2..459554483a 100644
  )
  from vllm.model_executor.models.mistral_large_3 import MistralLarge3ForCausalLM
  
-@@ -66,7 +67,7 @@ class EagleMistralLarge3Model(DeepseekV2Model):
+@@ -62,7 +63,8 @@ class EagleMistralLarge3Model(DeepseekV2Model):
  
          self.vocab_size = config.vocab_size
  
--        assert get_pp_group().world_size == 1
-+        # PP>1 is fine: the drafter runs whole on the last stage (see forward).
+-        assert not in_single_pp_stage()
++        # PP>1 is fine: the drafter is built in single_pp_stage() and runs whole
++        # on the last stage (see forward).
          self.embed_tokens = VocabParallelEmbedding(
              config.vocab_size,
              config.hidden_size,
-@@ -127,11 +128,34 @@ class EagleMistralLarge3Model(DeepseekV2Model):
+@@ -123,11 +125,34 @@ class EagleMistralLarge3Model(DeepseekV2Model):
          if inputs_embeds is None:
              inputs_embeds = self.embed_input_ids(input_ids)
          inputs_embeds = self.fc(torch.cat((inputs_embeds, hidden_states), dim=-1))
@@ -132,7 +141,7 @@ index d42bee6bb2..459554483a 100644
  
  
  class EagleMistralLarge3ForCausalLM(
-@@ -145,12 +169,18 @@ class EagleMistralLarge3ForCausalLM(
+@@ -141,12 +166,18 @@ class EagleMistralLarge3ForCausalLM(
          },
      )
  
@@ -151,9 +160,9 @@ index d42bee6bb2..459554483a 100644
 +        # count (get_num_layers), which under PP would reuse a target layer
 +        # index on the last stage. Same value when PP=1.
 +        target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
-         vllm_config.model_config = speculative_config.draft_model_config
          # draft model quantization config may differ from target model
-         self.quant_config = VllmConfig.get_quantization_config(
+         draft_quant_config = VllmConfig.get_quantization_config(
+             speculative_config.draft_model_config, vllm_config.load_config
 -- 
 2.43.0
 

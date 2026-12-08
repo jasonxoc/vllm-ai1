@@ -1,7 +1,7 @@
-From 731de27125ecad9eaee62538e8838bfded37ad72 Mon Sep 17 00:00:00 2001
+From 70fb663cf762cdad46ed60cf2dadae52e6d4e218 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 05/14] [Qwen4Exp] PLE SSD offload
+Subject: [PATCH 05/19] PLE SSD offload
 
 Serve the PLE table from NVMe (ple_ssd_offload in additional_config):
 PLESSDTable with optional native AIO helper (ple_ssd_io.c), prompt
@@ -17,16 +17,16 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  .../model_loader/default_loader.py            |  15 +-
  .../qwen4_exp/common/ngram_embedding.py       |   2 +
  vllm/models/qwen4_exp/nvidia/model_state.py   |  30 +
- .../qwen4_exp/nvidia/ngram_embedding.py       |  15 +-
+ .../qwen4_exp/nvidia/ngram_embedding.py       |  18 +-
  vllm/models/qwen4_exp/nvidia/ple_ssd.py       | 712 ++++++++++++++++++
  vllm/models/qwen4_exp/nvidia/ple_ssd_io.c     | 113 +++
- vllm/v1/worker/gpu/cudagraph_utils.py         |  45 +-
- 10 files changed, 1250 insertions(+), 22 deletions(-)
+ vllm/v1/worker/gpu/cudagraph_utils.py         |  41 +-
+ 10 files changed, 1248 insertions(+), 23 deletions(-)
  create mode 100644 vllm/models/qwen4_exp/nvidia/ple_ssd.py
  create mode 100644 vllm/models/qwen4_exp/nvidia/ple_ssd_io.c
 
 diff --git a/tests/models/qwen4_exp/test_ple.py b/tests/models/qwen4_exp/test_ple.py
-index dba85334e..f28ebeba8 100644
+index 956fd311f6..03c92b2ea2 100644
 --- a/tests/models/qwen4_exp/test_ple.py
 +++ b/tests/models/qwen4_exp/test_ple.py
 @@ -1,8 +1,10 @@
@@ -40,15 +40,15 @@ index dba85334e..f28ebeba8 100644
  from dataclasses import dataclass
  from itertools import accumulate
  from pathlib import Path
-@@ -63,6 +65,7 @@ from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
-     stage_checkpoint_rows,
+@@ -80,6 +82,7 @@ from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
+     stage_host_rows,
  )
  from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLELayer
 +from vllm.models.qwen4_exp.nvidia.ple_ssd import PLESSDTable, Qwen4ExpPLESSDEmbedding
  from vllm.platforms import current_platform
  from vllm.utils.gpu_sync_debug import with_gpu_sync_check
  from vllm.utils.torch_utils import weak_ref_tensor
-@@ -293,6 +296,313 @@ def test_ple_shard_overlap_and_copy() -> None:
+@@ -312,6 +315,313 @@ def test_ple_shard_overlap_and_copy() -> None:
      torch.testing.assert_close(destination[3], torch.tensor([-1.0, -1.0]))
  
  
@@ -363,10 +363,10 @@ index dba85334e..f28ebeba8 100644
      embedding = _make_test_ple_embedding(tp_start=4, tp_end=8)
      destination = torch.ones(4, 2)
 diff --git a/tests/v1/cudagraph/test_breakable_cudagraph.py b/tests/v1/cudagraph/test_breakable_cudagraph.py
-index 7379e505e..aff20555d 100644
+index 68f2a707e1..65502f0140 100644
 --- a/tests/v1/cudagraph/test_breakable_cudagraph.py
 +++ b/tests/v1/cudagraph/test_breakable_cudagraph.py
-@@ -394,17 +394,25 @@ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
+@@ -468,17 +468,25 @@ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
      assert log == ["eager", "eager", "eager"]
  
  
@@ -394,7 +394,7 @@ index 7379e505e..aff20555d 100644
          # In-place double; stands in for "real" attention work.
          t.mul_(2.0)
  
-@@ -420,7 +428,16 @@ def test_decorator_breaks_when_invoked_inside_capture(cuda_capture_stream):
+@@ -494,7 +502,16 @@ def test_decorator_breaks_when_invoked_inside_capture(cuda_capture_stream):
      # segment actually mutates state during capture.
      x.fill_(0.0)
      cap = BreakableCUDAGraphCapture()
@@ -413,7 +413,7 @@ index 7379e505e..aff20555d 100644
          attention_like(x)  # eager: x *= 2 (on x == 0, no-op)
          x.add_(1.0)  # recorded
 diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
-index e69672470..288dab3e5 100644
+index d3901a07c0..8deeb0383e 100644
 --- a/vllm/compilation/breakable_cudagraph.py
 +++ b/vllm/compilation/breakable_cudagraph.py
 @@ -72,7 +72,7 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
@@ -445,10 +445,10 @@ index e69672470..288dab3e5 100644
  
          # Weak-ref args: strong refs in the replay lambda pin cudagraph-pool
 diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
-index 340655e67..a6382f81f 100644
+index 4e31b618c3..e3e419aed3 100644
 --- a/vllm/model_executor/model_loader/default_loader.py
 +++ b/vllm/model_executor/model_loader/default_loader.py
-@@ -314,7 +314,20 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -348,7 +348,20 @@ class DefaultModelLoader(BaseModelLoader):
                  self.load_config.use_tqdm_on_load,
              )
          elif use_safetensors:
@@ -471,7 +471,7 @@ index 340655e67..a6382f81f 100644
                      hf_weights_files,
                      self.load_config.use_tqdm_on_load,
 diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
-index b981f42b4..39684d004 100644
+index 4ae45d6a9e..2203dde8de 100644
 --- a/vllm/models/qwen4_exp/common/ngram_embedding.py
 +++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
 @@ -68,6 +68,8 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
@@ -484,7 +484,7 @@ index b981f42b4..39684d004 100644
      def __init__(
          self,
 diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
-index 60454e485..e217bfde0 100644
+index 4959e23224..15cbe20a5a 100644
 --- a/vllm/models/qwen4_exp/nvidia/model_state.py
 +++ b/vllm/models/qwen4_exp/nvidia/model_state.py
 @@ -8,6 +8,7 @@ import torch
@@ -517,7 +517,7 @@ index 60454e485..e217bfde0 100644
          self.uses_ngram_embedding = bool(config.ple_layer_ids)
          if not self.uses_ngram_embedding:
 @@ -94,6 +109,21 @@ class Qwen4ExpModelState(MambaHybridModelState):
-             and isinstance(module.ngram_embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
          ]
  
 +    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -539,20 +539,20 @@ index 60454e485..e217bfde0 100644
          self,
          input_batch: InputBatch,
 diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
-index c21cd7797..126ab8e69 100644
+index 3f8ede834f..9b608ad8fc 100644
 --- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
 +++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
-@@ -431,7 +431,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+@@ -433,7 +433,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
          )
          if params_dtype is None:
              params_dtype = torch.get_default_dtype()
 -        engram_config = get_current_vllm_config().engram_config
 +        vllm_config = get_current_vllm_config()
 +        engram_config = vllm_config.engram_config
-         embedding_cls = (
-             Qwen4ExpPLEDiskOffloadEmbedding
-             if engram_config is not None and engram_config.disk_offload
-@@ -443,12 +444,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         embedding_cls: type[Qwen4ExpPLEEmbedding] = (
+             Qwen4ExpPLEPoolEmbedding
+             if engram_config is not None and engram_config.peer_group_size
+@@ -447,6 +448,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
              if engram_config is not None and engram_config.cpu_offload
              else Qwen4ExpPLEDeviceEmbedding
          )
@@ -562,6 +562,20 @@ index c21cd7797..126ab8e69 100644
 +            from .ple_ssd import Qwen4ExpPLESSDEmbedding
 +
 +            embedding_cls = Qwen4ExpPLESSDEmbedding
+         if (
+             issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
+             and not is_uva_available()
+@@ -457,17 +464,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+         # Disk-offload state is loader-owned, and processed-weight loading cannot
+         # materialize the ordinary attributes used by host staging.
+-        if embedding_cls in (
++        # The SSD table (ple_ssd_offload) reads its rows itself as well.
++        if ssd_offload or embedding_cls in (
+             Qwen4ExpPLEDiskOffloadEmbedding,
+             Qwen4ExpPLEHostMemoryEmbedding,
+         ):
+             embedding_quant_method.supports_pre_processed_weights = False
          # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
 -        # Disk-offload ranks hold full rows, so they only shard tokens.
 +        # Disk-offload and SSD ranks hold full rows, so they only shard tokens.
@@ -573,7 +587,7 @@ index c21cd7797..126ab8e69 100644
          )
          self.ngram_embedding = embedding_cls(
              padded_vocab_size,
-@@ -664,10 +672,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+@@ -689,10 +698,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
              embedding.org_vocab_size + self.split_ngram_parts - 1
          ) // self.split_ngram_parts
  
@@ -589,7 +603,7 @@ index c21cd7797..126ab8e69 100644
                  if buffer.shape != loaded_weight.shape:
 diff --git a/vllm/models/qwen4_exp/nvidia/ple_ssd.py b/vllm/models/qwen4_exp/nvidia/ple_ssd.py
 new file mode 100644
-index 000000000..58726a1a2
+index 0000000000..58726a1a26
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/ple_ssd.py
 @@ -0,0 +1,712 @@
@@ -1307,7 +1321,7 @@ index 000000000..58726a1a2
 +            self._table.close()
 diff --git a/vllm/models/qwen4_exp/nvidia/ple_ssd_io.c b/vllm/models/qwen4_exp/nvidia/ple_ssd_io.c
 new file mode 100644
-index 000000000..75c5ea3ab
+index 0000000000..75c5ea3abf
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/ple_ssd_io.c
 @@ -0,0 +1,113 @@
@@ -1425,7 +1439,7 @@ index 000000000..75c5ea3ab
 +  return error;
 +}
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index d3ce77f5e..052dda815 100644
+index d66f864e2a..ea43a3e057 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -14,6 +14,7 @@ import torch.nn as nn
@@ -1436,7 +1450,7 @@ index d3ce77f5e..052dda815 100644
      BreakableCUDAGraphWrapper,
      is_breakable_cudagraph_enabled,
  )
-@@ -200,7 +201,9 @@ class CudaGraphManager:
+@@ -192,7 +193,9 @@ class CudaGraphManager:
          # dispatch() is a plain dict lookup instead of a per-call bisect.
          self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
  
@@ -1447,7 +1461,7 @@ index d3ce77f5e..052dda815 100644
          self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
          # The stream of the last capture; graphs replayed inside these ones (in
          # their eager breaks) can capture on it to share the pool's free blocks.
-@@ -521,25 +524,39 @@ class CudaGraphManager:
+@@ -517,25 +520,35 @@ class CudaGraphManager:
                          assert desc not in self.graphs, (
                              f"Graph already captured for {desc}"
                          )
@@ -1467,7 +1481,7 @@ index d3ce77f5e..052dda815 100644
 -                                graph, pool, stream=self._capture_stream(desc)
 -                            ),
 -                        ):
--                            forward_fn(CUDAGraphMode.NONE)
+-                            forward_fn(CUDAGraphMode.FULL)
 -                            # Join offloader's copy stream after forward to avoid
 -                            # unjoined stream error. The last layer's start_prefetch
 -                            # forks copy_stream, but wait_prefetch only happens in
@@ -1487,11 +1501,7 @@ index d3ce77f5e..052dda815 100644
 +                                torch.cuda.stream(self._capture_stream(desc)),
 +                                capture_context,
 +                            ):
-+                                forward_fn(
-+                                    CUDAGraphMode.FULL
-+                                    if ssd_breaks
-+                                    else CUDAGraphMode.NONE
-+                                )
++                                forward_fn(CUDAGraphMode.FULL)
 +                                # Join offloader's copy stream after forward to
 +                                # avoid unjoined stream error. The last layer's
 +                                # start_prefetch forks copy_stream, but

@@ -1,8 +1,8 @@
-From 84c117e86d2dc5945d0a709b8fe5b06b76a79f8f Mon Sep 17 00:00:00 2001
+From 8c18711e747a4091e99bb274af7f1a647bf7947a Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:23:18 +0000
-Subject: [PATCH] [Frontend] Mistral parser: silence Pydantic serializer
- warnings on the grammar dump
+Subject: [PATCH 18/19] Mistral parser: silence Pydantic serializer warnings on
+ the grammar dump
 
 Building the tool-call grammar dumps the request's messages and tools. By
 then the chat renderer has turned assistant tool-call arguments into dicts

@@ -1,8 +1,7 @@
-From b815b6a1ea156397b63798973beae76bdf8ec4f1 Mon Sep 17 00:00:00 2001
+From c4083c2bf0437b735283f239a5f76550b8e5e64e Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 08/14] [Qwen4Exp] Runtime refusal abliteration
- (QWEN38_ABLITERATION)
+Subject: [PATCH 08/19] Runtime refusal abliteration (QWEN38_ABLITERATION)
 
 Project one direction out of every residual writer (o_proj/out_proj,
 expert sum, PLE value, embeddings, MTP embedding). Ported from
@@ -11,15 +10,15 @@ DominikBucko/qwen38-flash-next-2x3090 (Apache-2.0).
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  vllm/models/qwen4_exp/nvidia/abliteration.py | 114 +++++++++++++++++++
- vllm/models/qwen4_exp/nvidia/model.py        |  12 ++
+ vllm/models/qwen4_exp/nvidia/model.py        |  18 +++
  vllm/models/qwen4_exp/nvidia/mtp.py          |  10 +-
  vllm/models/qwen4_exp/nvidia/ple_layer.py    |   8 ++
- 4 files changed, 143 insertions(+), 1 deletion(-)
+ 4 files changed, 149 insertions(+), 1 deletion(-)
  create mode 100644 vllm/models/qwen4_exp/nvidia/abliteration.py
 
 diff --git a/vllm/models/qwen4_exp/nvidia/abliteration.py b/vllm/models/qwen4_exp/nvidia/abliteration.py
 new file mode 100644
-index 000000000..27d19bff1
+index 0000000000..27d19bff15
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/abliteration.py
 @@ -0,0 +1,114 @@
@@ -138,18 +137,18 @@ index 000000000..27d19bff1
 +        x.sub_(torch.outer(x.reshape(-1, width) @ r, r).view(x.shape))
 +    return x
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index f705c9c76..33ad428a6 100644
+index 3e11c99d0a..fe185ab816 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
-@@ -83,6 +83,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
  from vllm.v1.kv_cache_interface import MambaSpec
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 +from . import abliteration
- from .hyperconnection import GatedResidual, HyperConnectionConfig
- from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
- from .mega_moe import Qwen4ExpMegaMoeBlock
-@@ -291,6 +292,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+ from .hyperconnection import (
+     BlockOutput,
+     GatedResidual,
+@@ -364,6 +365,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
              hc_config,
              prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
          )
@@ -162,7 +161,7 @@ index f705c9c76..33ad428a6 100644
  
      def forward(
          self,
-@@ -344,6 +351,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -417,6 +424,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
              )
          else:
              raise ValueError("Invalid layer_type")
@@ -171,21 +170,27 @@ index f705c9c76..33ad428a6 100644
  
          mlp_hc = self.mlp_hyper_connection
          if self.use_hc_sequence_parallel:
-@@ -365,6 +374,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -438,6 +447,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
                  mlp_out = (
                      sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                  )
 +        # PATCH (abliteration): the routed+shared expert sum before it is written
 +        # residual - the projection of the sum equals patching every down_proj.
-+        abliteration.project_(mlp_out, self._abliteration_r)
++        # A deferred shared add (GatedSharedMoEOutput: routed + sigmoid(g) * shared,
++        # g one scalar per row) is projected term by term, which is the same.
++        if isinstance(mlp_out, GatedSharedMoEOutput):
++            abliteration.project_(mlp_out.routed, self._abliteration_r)
++            abliteration.project_(mlp_out.shared, self._abliteration_r)
++        else:
++            abliteration.project_(mlp_out, self._abliteration_r)
          return hidden_states, mlp_out, injection
  
  
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index bda927a4e..e26f5e8da 100644
+index 72929a6065..c1fd55ef4a 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -52,6 +52,7 @@ from vllm.models.common.ops.sequence_parallel import (
+@@ -51,6 +51,7 @@ from vllm.models.common.ops.sequence_parallel import (
  from vllm.sequence import IntermediateTensors
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -193,7 +198,7 @@ index bda927a4e..e26f5e8da 100644
  from .hyperconnection import GatedResidual, HyperConnectionConfig
  from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
  from .model import (
-@@ -207,6 +208,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+@@ -206,6 +207,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
          self.hc_count = config.hc_count
  
          self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
@@ -203,8 +208,8 @@ index bda927a4e..e26f5e8da 100644
          draft_vllm_config = _make_draft_vllm_config(
              vllm_config,
              self.mtp_start_layer_idx,
-@@ -306,7 +310,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
-             buffer[:num_rows].copy_(selected)
+@@ -332,7 +336,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+                 )
  
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
 -        return self.embed_tokens(input_ids)
@@ -217,18 +222,18 @@ index bda927a4e..e26f5e8da 100644
      def forward(
          self,
 diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
-index 92ec76495..df46444b6 100644
+index a6898dc206..19cadab114 100644
 --- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
-@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
- from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
+ )
  
  from ..common.ops.ple import ple_conv, ple_gate
 +from . import abliteration
  from .ngram_embedding import Qwen4ExpNGramEmbedding
  
  
-@@ -128,6 +129,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+@@ -122,6 +123,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
              prefix=f"{prefix}.kv_proj",
              disable_tp=True,
          )
@@ -239,7 +244,7 @@ index 92ec76495..df46444b6 100644
          norm_args = (
              self.hc_hidden_size,
              config.rms_norm_eps,
-@@ -462,6 +467,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+@@ -439,6 +444,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
          embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
          kv, _ = self.kv_proj(embeddings)
          key, value = kv.split(self.kv_proj.output_sizes, dim=-1)

@@ -1,5 +1,8 @@
-From: Jason Cox
-Subject: [PATCH 15/15] [sm80] Thin-M BF16 GEMM for unquantized linears (VLLM_THIN_GEMM)
+From 55650b60065febe885912ea9dfbff1716ee4edd0 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Mon, 7 Dec 2026 20:02:33 +0000
+Subject: [PATCH 15/19] [sm80] Thin-M BF16 GEMM for unquantized linears
+ (VLLM_THIN_GEMM)
 
 Vendors the split-K Triton thin GEMM from vllm-sm80 (Morrowmake/vllm-cmp170hx
 249b45b16d, Apache-2.0) into vllm/sm80/: thin_gemm_v74.py unchanged, tuning.py
@@ -23,19 +26,27 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/model_executor/warmup/kernel_warmup.py |    5 +
  vllm/sm80/NOTICE                            |   10 +
  vllm/sm80/__init__.py                       |    9 +
- vllm/sm80/thin_gemm/__init__.py             |  161 +++++
- vllm/sm80/thin_gemm/check.py                |  147 ++++
- vllm/sm80/thin_gemm/thin_gemm_v74.py        | 1041 +++++++++++++++++++++++++++
+ vllm/sm80/thin_gemm/__init__.py             |  161 +++
+ vllm/sm80/thin_gemm/check.py                |  147 +++
+ vllm/sm80/thin_gemm/thin_gemm_v74.py        | 1041 +++++++++++++++++++
  vllm/sm80/thin_gemm/warmup.py               |  119 +++
- vllm/sm80/tuning.py                         |  280 +++++++
+ vllm/sm80/tuning.py                         |  280 +++++
  vllm/sm80/tuning/nvidia-cmp-170hx.toml      |   20 +
  12 files changed, 1806 insertions(+)
+ create mode 100644 vllm/sm80/NOTICE
+ create mode 100644 vllm/sm80/__init__.py
+ create mode 100644 vllm/sm80/thin_gemm/__init__.py
+ create mode 100644 vllm/sm80/thin_gemm/check.py
+ create mode 100644 vllm/sm80/thin_gemm/thin_gemm_v74.py
+ create mode 100644 vllm/sm80/thin_gemm/warmup.py
+ create mode 100644 vllm/sm80/tuning.py
+ create mode 100644 vllm/sm80/tuning/nvidia-cmp-170hx.toml
 
 diff --git a/setup.py b/setup.py
-index 9a5ee525c..4cf7854e2 100644
+index bff1e988ff..f867d88129 100644
 --- a/setup.py
 +++ b/setup.py
-@@ -1623,6 +1623,8 @@ package_data = {
+@@ -1644,6 +1644,8 @@ package_data = {
          "py.typed",
          "libs/*.so*",
          "model_executor/layers/fused_moe/configs/*.json",
@@ -45,10 +56,10 @@ index 9a5ee525c..4cf7854e2 100644
          # file-finder is inactive when building from a .git-less tree
          # (e.g. tarball/sdist builds), which silently drops them from
 diff --git a/vllm/envs.py b/vllm/envs.py
-index b6031910e..fcdc47fb7 100644
+index 30a3d2be39..c29a073b42 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -194,6 +194,8 @@ if TYPE_CHECKING:
+@@ -207,6 +207,8 @@ if TYPE_CHECKING:
      VLLM_RAY_EXTRA_ENV_VARS_TO_COPY: str = ""
      VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
      VLLM_MARLIN_REPACK_STAGED: bool = False
@@ -57,7 +68,7 @@ index b6031910e..fcdc47fb7 100644
      VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_USE_F16_ACCUM: bool = False
-@@ -1631,6 +1633,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1690,6 +1692,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_MARLIN_REPACK_STAGED": lambda: (
          os.environ.get("VLLM_MARLIN_REPACK_STAGED") == "1"
      ),
@@ -69,10 +80,10 @@ index b6031910e..fcdc47fb7 100644
      "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
          os.environ.get("VLLM_MARLIN_USE_ATOMIC_ADD", "0") == "1"
 diff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py
-index 8f9664b8a..2557333e9 100644
+index 205280379f..be92475a4c 100644
 --- a/vllm/model_executor/layers/utils.py
 +++ b/vllm/model_executor/layers/utils.py
-@@ -910,6 +910,12 @@ def dispatch_unquantized_gemm(
+@@ -942,6 +942,12 @@ def dispatch_unquantized_gemm(
  
      backend_spec = _FLASHINFER_BF16_BACKENDS.get(linear_backend)
      if backend_spec is None:
@@ -86,10 +97,10 @@ index 8f9664b8a..2557333e9 100644
  
      if not backend_spec.is_supported():
 diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
-index ec9c162ee..f557f53f6 100644
+index 4c23fa8cc6..88f2103989 100644
 --- a/vllm/model_executor/warmup/kernel_warmup.py
 +++ b/vllm/model_executor/warmup/kernel_warmup.py
-@@ -286,6 +286,11 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+@@ -321,6 +321,11 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
      compilation_config = worker.vllm_config.compilation_config
      cudagraph_capture_sizes = list(compilation_config.cudagraph_capture_sizes or [])
  
@@ -103,7 +114,7 @@ index ec9c162ee..f557f53f6 100644
          kimi_k3_triton_warmup(worker)
 diff --git a/vllm/sm80/NOTICE b/vllm/sm80/NOTICE
 new file mode 100644
-index 000000000..3b5b2c812
+index 0000000000..3b5b2c812f
 --- /dev/null
 +++ b/vllm/sm80/NOTICE
 @@ -0,0 +1,10 @@
@@ -119,7 +130,7 @@ index 000000000..3b5b2c812
 +https://github.com/Morrowmake/vllm-cmp170hx
 diff --git a/vllm/sm80/__init__.py b/vllm/sm80/__init__.py
 new file mode 100644
-index 000000000..3e7acb9ca
+index 0000000000..3e7acb9ca5
 --- /dev/null
 +++ b/vllm/sm80/__init__.py
 @@ -0,0 +1,9 @@
@@ -134,7 +145,7 @@ index 000000000..3e7acb9ca
 +"""
 diff --git a/vllm/sm80/thin_gemm/__init__.py b/vllm/sm80/thin_gemm/__init__.py
 new file mode 100644
-index 000000000..8c99c9dbd
+index 0000000000..8c99c9dbd5
 --- /dev/null
 +++ b/vllm/sm80/thin_gemm/__init__.py
 @@ -0,0 +1,161 @@
@@ -301,7 +312,7 @@ index 000000000..8c99c9dbd
 +    return cuda_unquantized_gemm(layer, x, weight, bias)
 diff --git a/vllm/sm80/thin_gemm/check.py b/vllm/sm80/thin_gemm/check.py
 new file mode 100644
-index 000000000..8ea3162d7
+index 0000000000..8ea3162d78
 --- /dev/null
 +++ b/vllm/sm80/thin_gemm/check.py
 @@ -0,0 +1,147 @@
@@ -454,7 +465,7 @@ index 000000000..8ea3162d7
 +    sys.exit(main())
 diff --git a/vllm/sm80/thin_gemm/thin_gemm_v74.py b/vllm/sm80/thin_gemm/thin_gemm_v74.py
 new file mode 100644
-index 000000000..1d1d2e8b3
+index 0000000000..1d1d2e8b33
 --- /dev/null
 +++ b/vllm/sm80/thin_gemm/thin_gemm_v74.py
 @@ -0,0 +1,1041 @@
@@ -1501,7 +1512,7 @@ index 000000000..1d1d2e8b3
 +    )
 diff --git a/vllm/sm80/thin_gemm/warmup.py b/vllm/sm80/thin_gemm/warmup.py
 new file mode 100644
-index 000000000..c7a5b9167
+index 0000000000..c7a5b91679
 --- /dev/null
 +++ b/vllm/sm80/thin_gemm/warmup.py
 @@ -0,0 +1,119 @@
@@ -1626,7 +1637,7 @@ index 000000000..c7a5b9167
 +    )
 diff --git a/vllm/sm80/tuning.py b/vllm/sm80/tuning.py
 new file mode 100644
-index 000000000..eeb76e252
+index 0000000000..eeb76e2528
 --- /dev/null
 +++ b/vllm/sm80/tuning.py
 @@ -0,0 +1,280 @@
@@ -1912,7 +1923,7 @@ index 000000000..eeb76e252
 +    table.cache_clear()
 diff --git a/vllm/sm80/tuning/nvidia-cmp-170hx.toml b/vllm/sm80/tuning/nvidia-cmp-170hx.toml
 new file mode 100644
-index 000000000..11144ce26
+index 0000000000..11144ce262
 --- /dev/null
 +++ b/vllm/sm80/tuning/nvidia-cmp-170hx.toml
 @@ -0,0 +1,20 @@
@@ -1936,3 +1947,6 @@ index 000000000..11144ce26
 +# Or point VLLM_SM80_TUNING_FILE at a file of the same schema.
 +schema = "sm80-tuning/1"
 +card = "NVIDIA CMP 170HX"
+-- 
+2.43.0
+

@@ -1,5 +1,16 @@
+From 282fd8e0ca99a42befcb3607d3a301b95acc6580 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Mon, 7 Dec 2026 20:02:39 +0000
+Subject: [PATCH 16/19] [Model] NemotronH VL: pipeline parallel (SupportsPP)
+
+SupportsPP on NemotronH_Nano_VL_V2 with make_empty_intermediate_tensors from the language model; multimodal weights load on the first PP stage only; ep_weight_filter treats nested mtp.* tensors as MTP.
+---
+ .../model_loader/ep_weight_filter.py               |  4 +++-
+ vllm/model_executor/models/nano_nemotron_vl.py     | 14 +++++++++++++-
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
 diff --git a/vllm/model_executor/model_loader/ep_weight_filter.py b/vllm/model_executor/model_loader/ep_weight_filter.py
-index 1ef3ed148..b0cab89d6 100644
+index 1ef3ed148f..b0cab89d60 100644
 --- a/vllm/model_executor/model_loader/ep_weight_filter.py
 +++ b/vllm/model_executor/model_loader/ep_weight_filter.py
 @@ -22,6 +22,8 @@ _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
@@ -21,7 +32,7 @@ index 1ef3ed148..b0cab89d6 100644
                  return True
          else:
 diff --git a/vllm/model_executor/models/nano_nemotron_vl.py b/vllm/model_executor/models/nano_nemotron_vl.py
-index a4d90f1e5..395b4b9b5 100644
+index 952d096625..c9e11d57b4 100644
 --- a/vllm/model_executor/models/nano_nemotron_vl.py
 +++ b/vllm/model_executor/models/nano_nemotron_vl.py
 @@ -39,6 +39,7 @@ from vllm.model_executor.models.interfaces import (
@@ -32,7 +43,7 @@ index a4d90f1e5..395b4b9b5 100644
      SupportsReplaySSM,
  )
  from vllm.model_executor.models.module_mapping import MultiModelKeys
-@@ -935,6 +936,7 @@ class NemotronH_Nano_VL_V2(
+@@ -944,6 +945,7 @@ class NemotronH_Nano_VL_V2(
      SupportsMultiModal,
      SupportsMultiModalPruning,
      SupportsLoRA,
@@ -40,7 +51,7 @@ index a4d90f1e5..395b4b9b5 100644
      SupportsReplaySSM,
  ):
      supports_mm_device_do_normalize = True
-@@ -992,6 +994,11 @@ class NemotronH_Nano_VL_V2(
+@@ -999,6 +1001,11 @@ class NemotronH_Nano_VL_V2(
                  hf_config=config.text_config,
                  prefix=maybe_prefix(prefix, "language_model"),
              )
@@ -52,7 +63,7 @@ index a4d90f1e5..395b4b9b5 100644
          llm_dtype = self.language_model.config.dtype
          assert isinstance(llm_dtype, torch.dtype)
          self.llm_dtype = llm_dtype
-@@ -1631,7 +1638,12 @@ class NemotronH_Nano_VL_V2(
+@@ -1682,7 +1689,12 @@ class NemotronH_Nano_VL_V2(
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
          mm_config = self.model_config.multimodal_config
          assert mm_config is not None
@@ -66,3 +77,6 @@ index a4d90f1e5..395b4b9b5 100644
              mm_config.get_limit_per_prompt(modality) == 0
              for modality in ("image", "video", "audio")
          )
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
-From 8742e9d39c0f6916553b97728a4952c0567b2ac2 Mon Sep 17 00:00:00 2001
+From c8e510c717b30d1833811f760167735c074685a2 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 09/14] [Qwen4Exp] Optional W4A16 MTP draft head
+Subject: [PATCH 09/19] Optional W4A16 MTP draft head
  (VLLM_MTP_DRAFT_HEAD_PATH)
 
 The drafter keeps its own Marlin W4A16 lm_head loaded from a packed
@@ -10,15 +10,15 @@ AlexBrandes/vllm 14457f89e).
 
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- vllm/models/qwen4_exp/nvidia/mtp.py           | 109 +++++++++++++++++-
+ vllm/models/qwen4_exp/nvidia/mtp.py           | 111 +++++++++++++++++-
  vllm/v1/worker/gpu/spec_decode/eagle/utils.py |   7 ++
- 2 files changed, 113 insertions(+), 3 deletions(-)
+ 2 files changed, 115 insertions(+), 3 deletions(-)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index e26f5e8da..aab68a7b8 100644
+index c1fd55ef4a..ac6ca6b46e 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -64,6 +64,58 @@ from .model import (
+@@ -63,6 +63,58 @@ from .model import (
      get_qsa_topk_buffer_width,
  )
  
@@ -77,31 +77,32 @@ index e26f5e8da..aab68a7b8 100644
  
  def _remap_ignored_layers(
      ignored_layers: list[str],
-@@ -456,9 +508,23 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -471,8 +523,24 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
              prefix=maybe_prefix(prefix, "mtp"),
          )
  
 +        self.draft_head_quantized = False
-         if get_pp_group().is_last_rank:
-             if config.tie_word_embeddings:
-                 self.lm_head = self.model.embed_tokens
-+            elif _d1_os.environ.get("VLLM_MTP_DRAFT_HEAD_PATH"):
-+                # Asgard patch D1: the drafter keeps its own Marlin W4A16 head.
-+                self.lm_head = ColumnParallelLinear(
-+                    config.hidden_size,
-+                    config.vocab_size,
-+                    bias=False,
-+                    return_bias=False,
-+                    quant_config=_QuantDraftHeadConfig(),
-+                    prefix=maybe_prefix(prefix, "lm_head"),
-+                )
-+                self.draft_head_quantized = True
-+                _d1_logger.info("MTP draft lm_head built as W4A16 GPTQ-Marlin head; packed weights from %s",
-+                                _d1_os.environ["VLLM_MTP_DRAFT_HEAD_PATH"])
-             else:
-                 self.lm_head = ParallelLMHead(
-                     config.vocab_size,
-@@ -501,12 +567,46 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         if config.tie_word_embeddings:
+             self.lm_head = self.model.embed_tokens
++        elif _d1_os.environ.get("VLLM_MTP_DRAFT_HEAD_PATH"):
++            # Asgard patch D1: the drafter keeps its own Marlin W4A16 head.
++            self.lm_head = ColumnParallelLinear(
++                config.hidden_size,
++                config.vocab_size,
++                bias=False,
++                return_bias=False,
++                quant_config=_QuantDraftHeadConfig(),
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++            self.draft_head_quantized = True
++            _d1_logger.info(
++                "MTP draft lm_head built as W4A16 GPTQ-Marlin head; packed weights from %s",
++                _d1_os.environ["VLLM_MTP_DRAFT_HEAD_PATH"],
++            )
+         else:
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+@@ -514,12 +582,46 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
      ) -> torch.Tensor | None:
          return self.logits_processor(self.lm_head, hidden_states)
  
@@ -150,7 +151,7 @@ index e26f5e8da..aab68a7b8 100644
  
          mapper = WeightsMapper(
              orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}
-@@ -515,7 +615,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -528,7 +630,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
              self,
              ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
          )
@@ -163,7 +164,7 @@ index e26f5e8da..aab68a7b8 100644
  
  __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index 8cba9af86..605ee1f84 100644
+index bea6da875d..1c3aa8fef2 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 @@ -1,5 +1,6 @@
@@ -173,7 +174,7 @@ index 8cba9af86..605ee1f84 100644
  from typing import Literal
  
  import torch
-@@ -146,6 +147,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -147,6 +148,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
          eagle_model,
          get_target_lm_head(target_model, target_language_model),
          speculative_config.draft_lm_head_quantization,

@@ -1,8 +1,7 @@
-From 435627a872d89504a783129f8a8268a01193549e Mon Sep 17 00:00:00 2001
+From c8c3b4ea4b47fe373f8c5c8d5890c6eaca62fdd5 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 10/14] [Qwen4Exp] Aux hidden-state taps for DFlash/EAGLE3
- drafters
+Subject: [PATCH 10/19] Aux hidden-state taps for DFlash/EAGLE3 drafters
 
 Expose completed outputs of selected layers, carried across PP stages in
 IntermediateTensors, keep embed_tokens on the last PP rank for the
@@ -15,12 +14,12 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 165 insertions(+), 4 deletions(-)
 
 diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
-index fb00c9fa0..e186f86ba 100644
+index 79f85f93b9..0a6914197d 100644
 --- a/vllm/model_executor/models/config.py
 +++ b/vllm/model_executor/models/config.py
-@@ -1364,10 +1364,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
-         if multimodal_config is not None and multimodal_config.language_model_only:
-             _strip_qwen4_exp_mrope(vllm_config.model_config)
+@@ -1660,10 +1660,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+             )
          spec_config = vllm_config.speculative_config
 +        # Asgard patch D3b: DFlash2 runs on the qwen4_exp aux-hidden-state tap (patch D3)
          if spec_config is not None and spec_config.method not in {
@@ -32,10 +31,10 @@ index fb00c9fa0..e186f86ba 100644
              raise NotImplementedError(
                  "Qwen4Exp speculative decoding supports only its native MTP "
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 33ad428a6..3fb72a64d 100644
+index fe185ab816..c4a79b0dcf 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
-@@ -95,6 +95,36 @@ from .qsa import Qwen4ExpQSAAttention
+@@ -104,6 +104,36 @@ from .qsa import Qwen4ExpQSAAttention
  # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
  _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
  
@@ -72,7 +71,7 @@ index 33ad428a6..3fb72a64d 100644
  
  def without_modelopt_fp4(
      quant_config: QuantizationConfig | None,
-@@ -430,8 +460,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+@@ -509,8 +539,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
              moe.experts.update_expert_map()
  
  
@@ -85,7 +84,7 @@ index 33ad428a6..3fb72a64d 100644
  
      def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
          super().__init__()
-@@ -464,12 +497,24 @@ class Qwen4ExpModel(nn.Module):
+@@ -543,12 +576,24 @@ class Qwen4ExpModel(nn.Module):
          else:
              self.topk_indices_buffer = None
          self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
@@ -111,9 +110,9 @@ index 33ad428a6..3fb72a64d 100644
  
          def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
              layer_idx = extract_layer_index(prefix)
-@@ -531,8 +576,84 @@ class Qwen4ExpModel(nn.Module):
-         else:
-             self._mtp_hidden_buffer = None
+@@ -624,8 +669,84 @@ class Qwen4ExpModel(nn.Module):
+                     buffer, torch.empty_like(buffer, device=device)
+                 )
  
 +    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
 +        # Asgard patch D3: validate, then the stock EagleModelMixin bookkeeping (sorted ids,
@@ -169,7 +168,7 @@ index 33ad428a6..3fb72a64d 100644
 +        self,
 +        layer: nn.Module,
 +        hidden_states: torch.Tensor,
-+        block_output: torch.Tensor | None,
++        block_output: BlockOutput | None,
 +        injection: torch.Tensor | None,
 +    ) -> torch.Tensor:
 +        """Asgard patch D3: completed output of ``layer``, mean over the HC streams.
@@ -197,7 +196,7 @@ index 33ad428a6..3fb72a64d 100644
  
      @staticmethod
      def _start_layer_ple_prefetch(
-@@ -585,6 +706,23 @@ class Qwen4ExpModel(nn.Module):
+@@ -679,6 +800,23 @@ class Qwen4ExpModel(nn.Module):
              hidden_states = intermediate_tensors["hidden_states"]
  
          full_num_tokens = positions.shape[-1]
@@ -221,7 +220,7 @@ index 33ad428a6..3fb72a64d 100644
          block_output = None
          injection = None
          last_layer = None
-@@ -640,6 +778,11 @@ class Qwen4ExpModel(nn.Module):
+@@ -734,6 +872,11 @@ class Qwen4ExpModel(nn.Module):
                  block_output = None
                  injection = None
                  hidden_states = hidden_states + deepstack_embed
@@ -233,7 +232,7 @@ index 33ad428a6..3fb72a64d 100644
  
          if not get_pp_group().is_last_rank:
              # PP transports one tensor, not the delayed HC tuple. Materialize
-@@ -648,7 +791,13 @@ class Qwen4ExpModel(nn.Module):
+@@ -742,7 +885,13 @@ class Qwen4ExpModel(nn.Module):
                  hidden_states = last_layer.mlp_hyper_connection.combine(
                      hidden_states, block_output, injection
                  )
@@ -248,7 +247,7 @@ index 33ad428a6..3fb72a64d 100644
  
          # The final mixer consumes the last pending combine and returns both
          # the sampled single stream and the materialized multi-stream state.
-@@ -681,6 +830,13 @@ class Qwen4ExpModel(nn.Module):
+@@ -775,6 +924,13 @@ class Qwen4ExpModel(nn.Module):
              # this tensor is needed by the final mixer regardless).
              num_tokens = multi_hidden.shape[0]
              self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
@@ -262,7 +261,7 @@ index 33ad428a6..3fb72a64d 100644
          return sample_hidden_states
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-@@ -724,6 +880,8 @@ class Qwen4ExpModel(nn.Module):
+@@ -818,6 +974,8 @@ class Qwen4ExpModel(nn.Module):
              weights,
              mapper=mapper,
          )
@@ -271,14 +270,14 @@ index 33ad428a6..3fb72a64d 100644
          return loaded
  
  
-@@ -734,6 +892,7 @@ class Qwen4ExpForCausalLM(
+@@ -828,6 +986,7 @@ class Qwen4ExpForCausalLM(
      SupportsLoRA,
      SupportsMRoPE,
      SupportsPP,
 +    _D3SupportsEagle3,  # Asgard patch D3
      Qwen4ExpMixtureOfExperts,
      IsHybrid,
- ):
+     SupportsReplaySSM,
 -- 
 2.43.0
 

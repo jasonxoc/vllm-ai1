@@ -1,8 +1,7 @@
-From bdf56d5ddddd78dd9237a52ec151350ed9d751c6 Mon Sep 17 00:00:00 2001
+From d5e3ca1e771e0dc6531651ae9be4b5bd463668a3 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 14/14] [Frontend] Thinking tags, reasoning field fallback,
- x-api-key auth
+Subject: [PATCH 14/19] Thinking tags, reasoning field fallback, x-api-key auth
 
 A1 resolve enable_thinking from inline think tags / reasoning_effort;
 A2 accept reasoning_content/thinking in history; accept x-api-key.
@@ -15,22 +14,17 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 53 insertions(+), 7 deletions(-)
 
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index 509bbf561..841e6531b 100644
+index ffe218e37b..59dc84c763 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
-@@ -200,7 +200,7 @@ class OpenAIServingChat(GenerateBaseServing):
+@@ -190,9 +190,47 @@ class OpenAIServingChat(GenerateBaseServing):
      def _effective_chat_template_kwargs(
          self, request: ChatCompletionRequest
      ) -> dict[str, Any]:
--        return (
-+        kwargs = (
-             request.build_chat_params(
-                 self.chat_template,
-                 self.chat_template_content_format,
-@@ -209,6 +209,44 @@ class OpenAIServingChat(GenerateBaseServing):
-             .with_defaults(self.default_chat_template_kwargs)
-             .chat_template_kwargs
-         )
+-        return self.renderer.resolve_chat_params(
++        kwargs = self.renderer.resolve_chat_params(
+             request.build_chat_params()
+         ).chat_template_kwargs
 +        # Asgard patch A1: keep the chat template and the reasoning parser in agreement about thinking.
 +        # The parser only reads enable_thinking. Resolve it the way Qwen Asgard does: the last inline tag in
 +        # conversation order wins (<|think_off|> = off, <|think_on|> = on, an effort tag keeps enable_thinking);
@@ -73,10 +67,10 @@ index 509bbf561..841e6531b 100644
      def _make_parser(
          self,
 diff --git a/vllm/entrypoints/serve/middleware/authenticate.py b/vllm/entrypoints/serve/middleware/authenticate.py
-index f757600f4..71c738865 100644
+index e105a731f0..59027b11d0 100644
 --- a/vllm/entrypoints/serve/middleware/authenticate.py
 +++ b/vllm/entrypoints/serve/middleware/authenticate.py
-@@ -29,12 +29,15 @@ class AuthenticationMiddleware:
+@@ -30,12 +30,15 @@ class AuthenticationMiddleware:
  
      def verify_token(self, headers: Headers) -> bool:
          authorization_header_value = headers.get("Authorization")
@@ -99,10 +93,10 @@ index f757600f4..71c738865 100644
          param_hash = hashlib.sha256(param.encode("utf-8")).digest()
  
 diff --git a/vllm/renderers/chat_utils/chat_message.py b/vllm/renderers/chat_utils/chat_message.py
-index 9ac308af2..e976a045a 100644
+index 5a672e6019..fbdc20bfad 100644
 --- a/vllm/renderers/chat_utils/chat_message.py
 +++ b/vllm/renderers/chat_utils/chat_message.py
-@@ -617,6 +617,11 @@ def parse_chat_message_content(
+@@ -614,6 +614,11 @@ def parse_chat_message_content(
      role = message["role"]
      content = message.get("content")
      reasoning = message.get("reasoning")
