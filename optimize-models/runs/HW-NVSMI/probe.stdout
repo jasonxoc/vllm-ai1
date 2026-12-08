@@ -1,0 +1,2 @@
+name, uuid, pci.bus_id, memory.total [MiB], clocks.max.sm [MHz], clocks.max.memory [MHz], clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu, pcie.link.gen.max, pcie.link.width.max, ecc.mode.current, clocks_event_reasons.active
+NVIDIA Graphics Device, GPU-878171bb-47d5-9e36-a0fe-17f2d71b103e, 00000000:81:00.0, 81920 MiB, 1410 MHz, 1458 MHz, 135 MHz, 1458 MHz, 250.00 W, 28, 4, 16, Enabled, 0x0000000000000001

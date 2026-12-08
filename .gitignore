@@ -12,3 +12,4 @@
 /iiusi0n/
 *.log
 __pycache__/
+**/target/

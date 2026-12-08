@@ -1,0 +1,8 @@
+{
+  "id": "cuda-gemm",
+  "seconds": 120,
+  "command": [
+    "/path/to/reviewed/cuda-gemm-test",
+    "--help"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "id": "cuda-bandwidth",
+  "seconds": 120,
+  "command": [
+    "/path/to/reviewed/cuda-bandwidth-test"
+  ]
+}

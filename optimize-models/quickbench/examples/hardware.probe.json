@@ -1,0 +1,8 @@
+{
+  "id": "hardware",
+  "seconds": 30,
+  "command": [
+    "nvidia-smi",
+    "-q"
+  ]
+}

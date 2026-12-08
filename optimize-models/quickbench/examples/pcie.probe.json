@@ -1,0 +1,13 @@
+{
+  "id": "pcie",
+  "seconds": 120,
+  "command": [
+    "nvidia-smi",
+    "--query-gpu=uuid,pcie.link.gen.current,pcie.link.width.current,clocks.sm,clocks.mem,power.draw,temperature.gpu,memory.used",
+    "--format=csv",
+    "-l",
+    "1",
+    "-f",
+    "/dev/stdout"
+  ]
+}

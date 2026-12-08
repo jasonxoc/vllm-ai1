@@ -1,0 +1,1 @@
+{"id":"HW-NVSMI","seconds":30,"command":["nvidia-smi","--query-gpu=name,uuid,pci.bus_id,memory.total,clocks.max.sm,clocks.max.mem,clocks.sm,clocks.mem,power.limit,temperature.gpu,pcie.link.gen.max,pcie.link.width.max,ecc.mode.current,clocks_throttle_reasons.active","--format=csv"]}

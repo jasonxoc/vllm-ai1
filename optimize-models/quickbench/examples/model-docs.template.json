@@ -1,0 +1,29 @@
+{
+  "provider": "REPLACE",
+  "model_revision": "REPLACE_WITH_PINNED_REVISION",
+  "architecture": "moe",
+  "reviewed_by_agent": false,
+  "documents": [
+    {
+      "kind": "official_model_card",
+      "url": "REPLACE",
+      "revision": "REPLACE",
+      "notes": "REPLACE with section-level evidence"
+    }
+  ],
+  "decisions": {
+    "model_card": "",
+    "architecture": "",
+    "inference": "",
+    "quantization": "",
+    "context": "",
+    "sampling": "",
+    "speculation": "",
+    "engine_support": "",
+    "limitations": "",
+    "license": ""
+  },
+  "unresolved": [
+    "Read official sources and resolve model/engine-specific decisions before setting reviewed_by_agent true."
+  ]
+}

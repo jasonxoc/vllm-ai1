@@ -1,0 +1,25 @@
+{
+  "provider": "Qwen (Alibaba)",
+  "model_revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+  "architecture": "hybrid",
+  "reviewed_by_agent": true,
+  "documents": [
+    {"kind": "official_model_card", "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8", "revision": "4d35041fcd017a5608bd83bb65388757919d029c (local) and 96ea0a8503cae69ab63ba4710bce595e50d2998e (latest)", "notes": "Accessed 2026-12-08. Read the local README.md in full (Model Overview, Quickstart, API Usage, Thinking Control, Best Practices) and diffed it against latest. Latest adds 2026/12/07: MTP module updated for speed, main weights unchanged. Files changed: model-00031..00033 (MTP) only."},
+    {"kind": "official_tokenizer_doc", "url": "file:///models/qwen4-35b-a3b-fp8/README-tokenizer.md", "revision": "4d35041fcd017a5608bd83bb65388757919d029c", "notes": "Accessed 2026-12-08. Official encoding_qwen4.py needs trust_remote_code. The Jinja template is compat-only, so prompts are rendered with the official encoder and sent as token IDs."},
+    {"kind": "engine_recipe", "url": "https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B", "revision": "accessed 2026-12-08", "notes": "B300 FP8 command: MTP num_speculative_tokens=3 with index_share_for_mtp_iteration, kv nvfp4 (Blackwell only), prefix caching. Ascend example: max-num-batched-tokens 4096, engram cpu_offload true. N-gram table defaults to host RAM (20.5 GB FP8). No SM80 guidance."},
+    {"kind": "local_engine_notes", "url": "file:///home/jason/src/ai-server-modes/etc/ai-server/vllm/qwen4-35b.env", "revision": "2026-12-08", "notes": "Production uses MTP2 because the 3rd draft was accepted only 10-37% of the time with the old MTP weights. FP8 runs as W8A16 Marlin. KV is BF16."}
+  ],
+  "decisions": {
+    "model_card": "Qwen4-35B-A3B-FP8, local revision 4d35041f (2026-12-04). The 12-07 MTP update (96ea0a85) is a separate candidate because only the MTP shards changed (official card, 2026/12/07 note).",
+    "architecture": "Hybrid MoE: 40 layers = 10x(3 Gated DeltaNet + 1 sparse attention), 256 experts with 8 routed + 1 shared, ~3B active, 20B n-gram PLE table at layer 2 (20.5 GB FP8), and 1 MTP layer (official card, Model Overview).",
+    "inference": "vLLM Qwen4MoeForConditionalGeneration at local BASE 2dcc6d1 plus patches 0001-0020. Weights 38.71 GiB on GPU (startup log). The PLE table defaults to host RAM (Engram cpu_offload=True), so a GPU-resident candidate is tested via --engram-config.",
+    "quantization": "Official FP8 block 128x128. SM80 has no FP8 MMA, so the run is Marlin W8A16 ('MarlinExperts w=float8_e4m3fn a=none' in the log). KV stays BF16 because nvfp4 is Blackwell-only (recipe).",
+    "context": "Native 1,048,576 tokens. Production serves 250,000 x 2 seqs. Screening workloads are 2K and 32K prompts, well inside that.",
+    "sampling": "Production: thinking mode, temp 1.0, top_p 0.95, top_k 20 (card Best Practices). The speed screen uses greedy, forced length, reasoning_effort=high template, via official encoder token IDs, and is labeled not a quality test.",
+    "speculation": "Native MTP. The recipe uses 3 tokens with index_share_for_mtp_iteration. Screen depths off/1/2/3/4. The updated MTP weights are a separate candidate (card 2026/12/07).",
+    "engine_support": "vLLM only (production engine; patched SM80 build). SGLang/llama.cpp are out of scope for this pass because the user asked to optimize ~/src/vllm.",
+    "limitations": "No native FP8 or NVFP4 on SM80. The SM count measured is 124, not the expected 128. Startup is about 90 s, over quickbench's 75 s readiness limit, so servers are launched externally on loopback and verified idle.",
+    "license": "Apache-2.0 (card front matter and LICENSE file)."
+  },
+  "unresolved": []
+}

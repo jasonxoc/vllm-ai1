@@ -1,0 +1,1 @@
+{"kind": "device", "name": "NVIDIA Graphics Device", "sm_count": 124, "cc": "8.0", "total_gib": 79.29779052734375, "free_gib": 78.8232421875, "torch": "2.14.0+cu132", "cuda": "13.2"}

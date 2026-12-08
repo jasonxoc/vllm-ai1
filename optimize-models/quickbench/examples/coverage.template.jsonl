@@ -1,0 +1,1 @@
+{"id":"E0001","engine":"llama.cpp","architecture":"moe","model_revision":"REPLACE","setting_family":"ubatch","value":128,"status":"planned","reason":null,"job":"REPLACE","baseline_id":"REPLACE","results_dir":null,"pp_tps":null,"pp_basis":null,"decode_tps":null,"draft_proposed":null,"draft_accepted":null,"draft_acceptance":null,"draft_mode":"mtp","next_hypothesis":null}

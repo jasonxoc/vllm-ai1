@@ -1,0 +1,39 @@
+{
+  "id": "EXAMPLE-REPLACE",
+  "seconds": 290,
+  "docs": "examples/model-docs.template.json",
+  "setting": {
+    "model_revision": "REPLACE_WITH_PINNED_REVISION",
+    "configuration": "REPLACE_WITH_VERIFIED_FLAGS",
+    "engine_revision": "REPLACE"
+  },
+  "bench": {
+    "engine": "llama.cpp",
+    "base_url": "http://127.0.0.1:8080",
+    "model": "REPLACE_WITH_SERVED_MODEL_ID",
+    "draft_mode": "mtp",
+    "cold": true,
+    "cache_disabled_evidence": "",
+    "concurrency": 1,
+    "requests": [
+      {
+        "label": "code-2k",
+        "prompt": "REPLACE_WITH_FROZEN_TOKEN_IDS_OR_TEXT",
+        "prompt_tokens": 2048,
+        "output_tokens": 128
+      },
+      {
+        "label": "prose-2k",
+        "prompt": "REPLACE_WITH_DIFFERENT_FROZEN_TOKEN_IDS_OR_TEXT",
+        "prompt_tokens": 2048,
+        "output_tokens": 128
+      },
+      {
+        "label": "reasoning-2k",
+        "prompt": "REPLACE_WITH_DIFFERENT_FROZEN_TOKEN_IDS_OR_TEXT",
+        "prompt_tokens": 2048,
+        "output_tokens": 128
+      }
+    ]
+  }
+}

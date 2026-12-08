@@ -1,0 +1,15 @@
+{"kind": "device", "name": "NVIDIA Graphics Device", "sm_count": 124, "cc": "8.0", "total_gib": 79.29779052734375, "free_gib": 78.8232421875, "torch": "2.14.0+cu132", "cuda": "13.2"}
+{"kind": "mempattern", "pattern": 0, "tested_gib": 75.5, "cumulative_errors": 0, "elapsed_s": 1.1}
+{"kind": "mempattern", "pattern": 1, "tested_gib": 75.5, "cumulative_errors": 0, "elapsed_s": 2.0}
+{"kind": "mempattern", "pattern": 2, "tested_gib": 75.5, "cumulative_errors": 0, "elapsed_s": 3.0}
+{"kind": "hbm_copy", "buffer_gib": 2, "gbps_read_plus_write": 1583.662501987401}
+{"kind": "gemm", "dtype": "fp16", "M": 8192, "N": 8192, "K": 8192, "tflops": 209.205107929304, "max_rel_err": 0.0003339579648079106, "ok": true}
+{"kind": "gemm", "dtype": "fp16", "M": 4096, "N": 2048, "K": 2048, "tflops": 218.95349145526566, "max_rel_err": 0.00031396072978791576, "ok": true}
+{"kind": "gemm", "dtype": "fp16", "M": 16, "N": 2048, "K": 2048, "tflops": 8.000425686368393, "max_rel_err": 0.000468291436418343, "ok": true}
+{"kind": "gemm", "dtype": "bf16", "M": 8192, "N": 8192, "K": 8192, "tflops": 229.2819792790643, "max_rel_err": 0.0023564597220104553, "ok": true}
+{"kind": "gemm", "dtype": "bf16", "M": 4096, "N": 2048, "K": 2048, "tflops": 130.52729650924363, "max_rel_err": 0.002684327673972124, "ok": true}
+{"kind": "gemm", "dtype": "bf16", "M": 16, "N": 2048, "K": 2048, "tflops": 7.05804856345677, "max_rel_err": 0.00415573583588193, "ok": true}
+{"kind": "gemm", "dtype": "fp32", "M": 8192, "N": 8192, "K": 8192, "tflops": 19.489597346442466, "max_rel_err": 3.1338970153661927e-06, "ok": true}
+{"kind": "gemm", "dtype": "fp32", "M": 4096, "N": 2048, "K": 2048, "tflops": 19.328494531438132, "max_rel_err": 2.0473599903036397e-06, "ok": true}
+{"kind": "gemm", "dtype": "fp32", "M": 16, "N": 2048, "K": 2048, "tflops": 4.636576645565309, "max_rel_err": 1.9873717691148645e-07, "ok": true}
+{"kind": "done", "memory_errors": 0}

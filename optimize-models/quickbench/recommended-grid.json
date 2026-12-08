@@ -1,0 +1,295 @@
+{
+  "semantics": "One setting per candidate relative to frozen best, not Cartesian product; compatibility/approval/fit gate each value; ledger every value as measured, blocked, unsupported, unsafe, deferred or timed_out. Every executed value gets PP, decode and draft acceptance where enabled. Keep separate no-draft control. Use model-card limits. Fine sweep around 128 after coarse peak.",
+  "common": {
+    "speculation": [
+      "off",
+      "native MTP",
+      "matching external draft",
+      "EAGLE",
+      "DFlash",
+      "DSpark",
+      "ngram",
+      "compatible combined"
+    ],
+    "draft_depth": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "draft_quant": [
+      "FP16",
+      "BF16",
+      "W4A16",
+      "Q4",
+      "Q5",
+      "Q6",
+      "W8A16",
+      "Q8_0"
+    ],
+    "context": [
+      1024,
+      4096,
+      8192,
+      16384,
+      32768,
+      65536,
+      131072,
+      262144
+    ],
+    "concurrency": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "power_w": [
+      140,
+      180,
+      200,
+      225,
+      250
+    ],
+    "cache_policy": [
+      "cold",
+      "warm"
+    ],
+    "kv_precision": [
+      "f16/f16",
+      "bf16/bf16",
+      "q8/q8",
+      "q8/q4",
+      "q4/q4",
+      "emulated FP8 if supported"
+    ],
+    "learned_ngram": [
+      "resident baseline",
+      "IQ4_NL",
+      "Q5_1",
+      "Q8_0",
+      "BF16"
+    ],
+    "weight_quant": [
+      "BF16",
+      "FP16",
+      "W4A16",
+      "W8A16",
+      "W8A8 conditional"
+    ],
+    "attention_backend": [
+      "engine auto",
+      "each provider-approved SM80 alternative"
+    ],
+    "graph": [
+      "on",
+      "off"
+    ],
+    "draft_confidence": [
+      0,
+      0.25,
+      0.5,
+      0.65,
+      0.75,
+      0.85
+    ],
+    "moe_kernel": [
+      "engine default",
+      "each compatible fused grouped GEMM",
+      "compatible prepacked low-M kernel",
+      "compatible shared expert fusion"
+    ],
+    "cpu_threads": [
+      1,
+      2,
+      4,
+      6,
+      8,
+      12
+    ]
+  },
+  "llama.cpp": {
+    "ubatch": [
+      16,
+      32,
+      40,
+      48,
+      56,
+      64,
+      70,
+      74,
+      80,
+      96,
+      112,
+      120,
+      124,
+      127,
+      128,
+      129,
+      132,
+      136,
+      144,
+      160,
+      192,
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048,
+      4096
+    ],
+    "ubatch_refinement": [
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144
+    ],
+    "batch": [
+      512,
+      1024,
+      2048,
+      4096,
+      8192
+    ],
+    "draft_ubatch": [
+      32,
+      64,
+      128,
+      256,
+      512
+    ],
+    "cuda_build": [
+      "auto",
+      "cuBLAS",
+      "MMQ"
+    ],
+    "flash_attention": [
+      "on",
+      "off"
+    ],
+    "graph_opt": [
+      "on",
+      "off"
+    ],
+    "repack": [
+      "on",
+      "off"
+    ],
+    "backend_sampling": [
+      "on",
+      "off"
+    ],
+    "weight_quant": [
+      "Q4_0",
+      "Q4_K_M",
+      "Q4_K_XL",
+      "IQ4_XS",
+      "IQ4_NL",
+      "Q5_K_M",
+      "Q6_K",
+      "Q8_0",
+      "F16",
+      "BF16"
+    ],
+    "launch_queue": [
+      "unset",
+      "2x",
+      "4x"
+    ]
+  },
+  "vllm": {
+    "max_num_batched_tokens": [
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      16384
+    ],
+    "gpu_memory_utilization": [
+      0.8,
+      0.85,
+      0.9,
+      0.93
+    ],
+    "chunked_prefill": [
+      "on",
+      "off"
+    ],
+    "graph_capture": [
+      "observed decode sizes",
+      "default",
+      "eager"
+    ]
+  },
+  "sglang": {
+    "chunked_prefill_size": [
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      16384
+    ],
+    "mem_fraction_static": [
+      0.75,
+      0.8,
+      0.85,
+      0.9
+    ],
+    "overlap": [
+      "on",
+      "off"
+    ],
+    "graph_capture": [
+      "observed decode sizes",
+      "default",
+      "disabled"
+    ],
+    "eagle_topk": [
+      1,
+      2,
+      4
+    ],
+    "prefill_scheduler": [
+      "default",
+      "each supported provider-approved alternative"
+    ]
+  }
+}
