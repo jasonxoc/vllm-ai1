@@ -1,7 +1,7 @@
-From c8c3b4ea4b47fe373f8c5c8d5890c6eaca62fdd5 Mon Sep 17 00:00:00 2001
+From e800f59a9a0b1a26ef714b26ac3cd59a0e1ec6da Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 10/19] Aux hidden-state taps for DFlash/EAGLE3 drafters
+Subject: [PATCH 10/20] Aux hidden-state taps for DFlash/EAGLE3 drafters
 
 Expose completed outputs of selected layers, carried across PP stages in
 IntermediateTensors, keep embed_tokens on the last PP rank for the
@@ -31,12 +31,12 @@ index 79f85f93b9..0a6914197d 100644
              raise NotImplementedError(
                  "Qwen4Exp speculative decoding supports only its native MTP "
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index fe185ab816..c4a79b0dcf 100644
+index d6b34a379f..9368283b07 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
-@@ -104,6 +104,36 @@ from .qsa import Qwen4ExpQSAAttention
- # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
- _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+@@ -100,6 +100,36 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
+ from .ple_layer import Qwen4ExpPLELayer
+ from .qsa import Qwen4ExpQSAAttention
  
 +# Asgard patch D3: DFlash2 target-feature tap (aux hidden states for EAGLE3/DFlash drafters).
 +# incoai/Qwen3.8-Flash-Next-DFlash2 was trained (its SGLang capture patch) on the COMPLETED outputs
@@ -71,7 +71,7 @@ index fe185ab816..c4a79b0dcf 100644
  
  def without_modelopt_fp4(
      quant_config: QuantizationConfig | None,
-@@ -509,8 +539,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+@@ -505,8 +535,11 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
              moe.experts.update_expert_map()
  
  
@@ -84,7 +84,7 @@ index fe185ab816..c4a79b0dcf 100644
  
      def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
          super().__init__()
-@@ -543,12 +576,24 @@ class Qwen4ExpModel(nn.Module):
+@@ -539,12 +572,24 @@ class Qwen4ExpModel(nn.Module):
          else:
              self.topk_indices_buffer = None
          self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
@@ -110,7 +110,7 @@ index fe185ab816..c4a79b0dcf 100644
  
          def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
              layer_idx = extract_layer_index(prefix)
-@@ -624,8 +669,84 @@ class Qwen4ExpModel(nn.Module):
+@@ -620,8 +665,84 @@ class Qwen4ExpModel(nn.Module):
                      buffer, torch.empty_like(buffer, device=device)
                  )
  
@@ -196,7 +196,7 @@ index fe185ab816..c4a79b0dcf 100644
  
      @staticmethod
      def _start_layer_ple_prefetch(
-@@ -679,6 +800,23 @@ class Qwen4ExpModel(nn.Module):
+@@ -675,6 +796,23 @@ class Qwen4ExpModel(nn.Module):
              hidden_states = intermediate_tensors["hidden_states"]
  
          full_num_tokens = positions.shape[-1]
@@ -220,7 +220,7 @@ index fe185ab816..c4a79b0dcf 100644
          block_output = None
          injection = None
          last_layer = None
-@@ -734,6 +872,11 @@ class Qwen4ExpModel(nn.Module):
+@@ -730,6 +868,11 @@ class Qwen4ExpModel(nn.Module):
                  block_output = None
                  injection = None
                  hidden_states = hidden_states + deepstack_embed
@@ -232,7 +232,7 @@ index fe185ab816..c4a79b0dcf 100644
  
          if not get_pp_group().is_last_rank:
              # PP transports one tensor, not the delayed HC tuple. Materialize
-@@ -742,7 +885,13 @@ class Qwen4ExpModel(nn.Module):
+@@ -738,7 +881,13 @@ class Qwen4ExpModel(nn.Module):
                  hidden_states = last_layer.mlp_hyper_connection.combine(
                      hidden_states, block_output, injection
                  )
@@ -247,7 +247,7 @@ index fe185ab816..c4a79b0dcf 100644
  
          # The final mixer consumes the last pending combine and returns both
          # the sampled single stream and the materialized multi-stream state.
-@@ -775,6 +924,13 @@ class Qwen4ExpModel(nn.Module):
+@@ -771,6 +920,13 @@ class Qwen4ExpModel(nn.Module):
              # this tensor is needed by the final mixer regardless).
              num_tokens = multi_hidden.shape[0]
              self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
@@ -261,7 +261,7 @@ index fe185ab816..c4a79b0dcf 100644
          return sample_hidden_states
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-@@ -818,6 +974,8 @@ class Qwen4ExpModel(nn.Module):
+@@ -814,6 +970,8 @@ class Qwen4ExpModel(nn.Module):
              weights,
              mapper=mapper,
          )
@@ -270,7 +270,7 @@ index fe185ab816..c4a79b0dcf 100644
          return loaded
  
  
-@@ -828,6 +986,7 @@ class Qwen4ExpForCausalLM(
+@@ -824,6 +982,7 @@ class Qwen4ExpForCausalLM(
      SupportsLoRA,
      SupportsMRoPE,
      SupportsPP,

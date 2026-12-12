@@ -1,0 +1,99 @@
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"The","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" user asks","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":": \"Carefully","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" reason step by step","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":": identify every possible","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" bug, race condition","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" or edge case in","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" this code and rank","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" them by severity.\"","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"\n\nThis is a","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" huge code dump","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" — multiple","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" CUT","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"LASS Cu","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"Te DSL kernels for","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" FlashAttention on","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" Blackwell/H","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"opper. The user","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" wants a careful","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" bug","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"/r","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"ace/","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"edge-case","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" analysis ranked","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" by severity.\n\n","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"I need to actually","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" do","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" the analysis","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":". This","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" is a legitimate","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" code","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" review request","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":". Let","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" me think about what","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" I can genuinely","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" identify","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" from the code.","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"\n\nLet me go","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" through the code carefully","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" and find real issues","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":". I","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" should be honest about","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" the","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" limits:","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" this","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":" is ~","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"1","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[{"index":0,"text":"0","logprobs":null,"finish_reason":"length","stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-83a1b2c276e04b4c","object":"text_completion","created":1796768815,"model":"qwen4-35b","choices":[],"usage":{"prompt_tokens":200000,"total_tokens":200128,"completion_tokens":128},"system_fingerprint":"vllm-0.34.0rc1.dev2305+g92734a5bf-8485ae00","metrics":{"time_to_first_token_ms":15151.25443400757,"time_to_first_content_token_ms":15151.25443400757,"generation_time_ms":593.1768080045003,"queue_time_ms":0.04395999712869525,"mean_itl_ms":4.670683527594491,"tokens_per_second":8.129858616832587,"speculative_decoding":{"mean_acceptance_length":2.7659574468085104,"draft_acceptance_rate":0.5886524822695035,"acceptance_histogram":[9,12,7,19],"num_spec_steps":47,"num_accepted_draft_tokens":83,"num_draft_tokens":141,"num_spec_tokens":3,"num_verified_draft_tokens":141}}}
+
+data: [DONE]

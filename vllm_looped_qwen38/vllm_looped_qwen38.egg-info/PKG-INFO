@@ -1,0 +1,7 @@
+Metadata-Version: 2.4
+Name: vllm-looped-qwen38
+Version: 0.3.1
+Summary: Zero-fork vLLM plugin for Looped Qwen3.8-27B & Qwen3.8-Flash-Next (gated_workspace recurrent depth + LoopCD-Hidden with auto-downloaded HuggingFace adapters)
+Requires-Python: >=3.10
+Requires-Dist: safetensors>=0.4.0
+Requires-Dist: huggingface_hub>=0.20.0

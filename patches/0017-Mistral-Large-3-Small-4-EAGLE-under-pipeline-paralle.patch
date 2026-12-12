@@ -1,7 +1,7 @@
-From d33018b4250e109f1a525a07e70e14f267a1d204 Mon Sep 17 00:00:00 2001
+From aa97f0df8e8e67c443d917b8970c353749639c54 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:02:43 +0000
-Subject: [PATCH 17/19] Mistral Large 3 / Small 4 EAGLE under pipeline parallel
+Subject: [PATCH 17/20] Mistral Large 3 / Small 4 EAGLE under pipeline parallel
 
 EagleMistralLarge3 asserted PP world size 1. Under PP the drafter runs on
 the last stage, where four things broke:

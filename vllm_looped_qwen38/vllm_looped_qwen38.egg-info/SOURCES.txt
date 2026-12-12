@@ -1,0 +1,15 @@
+README.md
+pyproject.toml
+vllm_looped_qwen38/__init__.py
+vllm_looped_qwen38/form_a_u1_quant.py
+vllm_looped_qwen38/layers.py
+vllm_looped_qwen38/loop_guards.py
+vllm_looped_qwen38/modeling_looped_qwen3_5.py
+vllm_looped_qwen38/modeling_looped_qwen4_exp.py
+vllm_looped_qwen38/worker_ext.py
+vllm_looped_qwen38.egg-info/PKG-INFO
+vllm_looped_qwen38.egg-info/SOURCES.txt
+vllm_looped_qwen38.egg-info/dependency_links.txt
+vllm_looped_qwen38.egg-info/entry_points.txt
+vllm_looped_qwen38.egg-info/requires.txt
+vllm_looped_qwen38.egg-info/top_level.txt

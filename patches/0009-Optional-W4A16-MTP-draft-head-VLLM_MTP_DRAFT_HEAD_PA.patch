@@ -1,7 +1,7 @@
-From c8e510c717b30d1833811f760167735c074685a2 Mon Sep 17 00:00:00 2001
+From fe603b137e780b9cb501f5c5601e3deb196f330a Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 09/19] Optional W4A16 MTP draft head
+Subject: [PATCH 09/20] Optional W4A16 MTP draft head
  (VLLM_MTP_DRAFT_HEAD_PATH)
 
 The drafter keeps its own Marlin W4A16 lm_head loaded from a packed
@@ -15,7 +15,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 115 insertions(+), 3 deletions(-)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index c1fd55ef4a..ac6ca6b46e 100644
+index cc5ae7edec..aba8be44cc 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -63,6 +63,58 @@ from .model import (

@@ -1,6 +1,8 @@
-# vllm-ai1
+# vllm-ai0
 
-The vLLM build behind ai1's vLLM modes (`~/src/ai-server-modes`, `etc/ai-server/vllm/*.env`):
+The vLLM build behind ai0's vLLM modes (`~/src/ai-server-modes`, `etc/ai-server/vllm/*.env`).
+As of 2026-12-12 this build runs on **ai0** and will continue to do so; it previously ran on ai1:
+
 upstream vLLM at `BASE`, plus the patches in `patches/`, with vLLM's precompiled CUDA extensions,
 running on two CMP 170HX cards (sm_80).
 
@@ -24,7 +26,7 @@ cd ~/src/vllm
 git clone https://github.com/vllm-project/vllm src
 git -C src checkout -b local-patches "$(cat BASE)"
 for p in patches/*.patch; do git -C src apply --index "$PWD/$p"; done
-git -C src commit -qm "ai1 patches 0001-0020"
+git -C src commit -qm "ai0 patches 0001-0020"
 
 # 2. venv: precompiled CUDA extensions for BASE, then the pinned packages
 uv venv .venv -p 3.12

@@ -1,7 +1,7 @@
-From 4d390080740d02c41f804132f1253b4c3eb1fccd Mon Sep 17 00:00:00 2001
+From 4d7f163fc60a2dc069be8a6815110065ce1ca971 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 03/19] Skip weights of other pipeline stages before reading
+Subject: [PATCH 03/20] Skip weights of other pipeline stages before reading
  them
 
 Compute the local layer range from get_pp_indices (honours

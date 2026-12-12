@@ -1,7 +1,7 @@
-From e413a9e86cae064f172a42452a7439c6fe5e27ff Mon Sep 17 00:00:00 2001
+From dd4b51694b3d38dc898476ff649029cc01a46034 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 01/19] Torch fallback for GPTQ/FP-Marlin weight repack
+Subject: [PATCH 01/20] Torch fallback for GPTQ/FP-Marlin weight repack
 
 Repack Marlin weights with a bit-exact torch implementation (4/8-bit) when
 the CUDA repack is unavailable or broken on sm80. FP4 expert repack opts
@@ -15,7 +15,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 84 insertions(+)
 
 diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
-index 20c217f5d1..4d1a9ab07e 100644
+index 7895fb3dd7..a7e75694e9 100644
 --- a/vllm/_custom_ops.py
 +++ b/vllm/_custom_ops.py
 @@ -1,6 +1,7 @@

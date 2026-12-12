@@ -1,7 +1,7 @@
-From d5e3ca1e771e0dc6531651ae9be4b5bd463668a3 Mon Sep 17 00:00:00 2001
+From ae527c296b5ca9e149c9cd42070e06d49ac606da Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 14/19] Thinking tags, reasoning field fallback, x-api-key auth
+Subject: [PATCH 14/20] Thinking tags, reasoning field fallback, x-api-key auth
 
 A1 resolve enable_thinking from inline think tags / reasoning_effort;
 A2 accept reasoning_content/thinking in history; accept x-api-key.

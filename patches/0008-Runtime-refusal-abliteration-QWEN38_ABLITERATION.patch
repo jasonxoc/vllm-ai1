@@ -1,7 +1,7 @@
-From c4083c2bf0437b735283f239a5f76550b8e5e64e Mon Sep 17 00:00:00 2001
+From 5def9c4015fb3db6bfaf9b625ba87f325f1429d9 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 08/19] Runtime refusal abliteration (QWEN38_ABLITERATION)
+Subject: [PATCH 08/20] Runtime refusal abliteration (QWEN38_ABLITERATION)
 
 Project one direction out of every residual writer (o_proj/out_proj,
 expert sum, PLE value, embeddings, MTP embedding). Ported from
@@ -137,7 +137,7 @@ index 0000000000..27d19bff15
 +        x.sub_(torch.outer(x.reshape(-1, width) @ r, r).view(x.shape))
 +    return x
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 3e11c99d0a..fe185ab816 100644
+index 25e71ea355..d6b34a379f 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -148,7 +148,7 @@ index 3e11c99d0a..fe185ab816 100644
  from .hyperconnection import (
      BlockOutput,
      GatedResidual,
-@@ -364,6 +365,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -360,6 +361,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
              hc_config,
              prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
          )
@@ -161,7 +161,7 @@ index 3e11c99d0a..fe185ab816 100644
  
      def forward(
          self,
-@@ -417,6 +424,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -413,6 +420,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
              )
          else:
              raise ValueError("Invalid layer_type")
@@ -170,7 +170,7 @@ index 3e11c99d0a..fe185ab816 100644
  
          mlp_hc = self.mlp_hyper_connection
          if self.use_hc_sequence_parallel:
-@@ -438,6 +447,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -434,6 +443,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
                  mlp_out = (
                      sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                  )
@@ -187,7 +187,7 @@ index 3e11c99d0a..fe185ab816 100644
  
  
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 72929a6065..c1fd55ef4a 100644
+index a536279571..cc5ae7edec 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -51,6 +51,7 @@ from vllm.models.common.ops.sequence_parallel import (

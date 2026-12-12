@@ -2,7 +2,8 @@
 """Freeze exact-length prompts as token-ID arrays rendered with the official Qwen4
 chat encoding (reasoning_effort=high, the provider default).
 usage: make_workload.py OUT.json PROMPT_TOKENS OUTPUT_TOKENS COUNT OFFSET
-Each prompt gets a distinct source document (no shared prefix beyond the template)."""
+Each prompt gets a distinct source document (no shared prefix beyond the template).
+DISTINCT_FILL=1 pads short documents with the following files instead of repeating them."""
 import json, sys, glob, os
 from transformers import AutoTokenizer
 
@@ -35,6 +36,12 @@ for i in range(COUNT):
     text = open(f, errors="replace").read()
     head, tail = tmpl.split("{}")
     body = tok.encode(text, add_special_tokens=False)
+    if os.environ.get("DISTINCT_FILL") == "1":  # long contexts: pad with the following files, not repeats
+        j = 1
+        while len(body) < P:
+            nxt = files[(OFFSET + i // 3 + j) % len(files)]
+            body += tok.encode(f"\n\n# ---- {os.path.basename(nxt)} ----\n" + open(nxt, errors="replace").read(), add_special_tokens=False)
+            j += 1
     while len(body) < P:
         body = body + body
     k = P - len(render(head + tail))

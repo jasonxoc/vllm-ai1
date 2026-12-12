@@ -1,7 +1,7 @@
-From 970509ed2c8d8bd848b5a76edaaa3d03bf9f1bae Mon Sep 17 00:00:00 2001
+From f2dff73fbc9e5435f5079e7754553474a40980d7 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 11/19] MTP n-gram lookup front-end (backport of #60615)
+Subject: [PATCH 11/20] MTP n-gram lookup front-end (backport of #60615)
 
 speculative_config.ngram_lookup: with one running request, draft by
 copying from an earlier n-gram match (default window 12-16) and skip the
@@ -19,7 +19,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 vllm/v1/worker/gpu/spec_decode/ngram/lookup.py
 
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index ef8c22d516..ab4ff944a2 100644
+index 38e8361ec9..2e5247e512 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
 @@ -550,6 +550,12 @@ class SpeculativeConfig:
@@ -35,7 +35,7 @@ index ef8c22d516..ab4ff944a2 100644
  
      # Alternative drafting strategies
      parallel_drafting: bool | None = None
-@@ -1549,7 +1555,17 @@ class SpeculativeConfig:
+@@ -1554,7 +1560,17 @@ class SpeculativeConfig:
              or issubclass(config_cls, DraftModelSpeculatorConfig)
          ):
              self.model = config_cls.default_model(self)
@@ -53,7 +53,7 @@ index ef8c22d516..ab4ff944a2 100644
          # The draft checkpoint may have determined the speculator.
          config_cls = get_speculator_config_class(self)
  
-@@ -1618,6 +1634,22 @@ class SpeculativeConfig:
+@@ -1623,6 +1639,22 @@ class SpeculativeConfig:
          """See `SpeculatorConfig.uses_separate_workspace_lane`."""
          return self.speculator_config.uses_separate_workspace_lane
  
@@ -76,7 +76,7 @@ index ef8c22d516..ab4ff944a2 100644
      @staticmethod
      def _maybe_override_draft_max_model_len(
          speculative_max_model_len: int | None,
-@@ -2023,6 +2055,27 @@ class SpeculativeConfig:
+@@ -2028,6 +2060,27 @@ class SpeculativeConfig:
              )
          self._verify_draft_eplb_config()
  
@@ -105,7 +105,7 @@ index ef8c22d516..ab4ff944a2 100644
              if self.parallel_drafting and not self.speculator_config.parallel_drafting:
                  raise ValueError(
 diff --git a/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py b/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
-index f1e9fd0130..87bd64c29f 100644
+index 0c6e78cfec..65c09e92ab 100644
 --- a/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
 @@ -110,6 +110,16 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
@@ -627,7 +627,7 @@ index 0000000000..5914ade2ab
 +        )
 +        return self.drafts[:num_reqs], self.has_match[:num_reqs]
 diff --git a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
-index b409f79a0a..46dd34b307 100644
+index a27a859284..7e1fb3482a 100644
 --- a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
 @@ -246,6 +246,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):

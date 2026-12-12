@@ -1,7 +1,7 @@
-From c88df306a2f6a4eefa1dc341414b6df8a59a5f5e Mon Sep 17 00:00:00 2001
+From 058d3771077286133693a2d1bf77d4d1d1eaab6f Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 12/19] Spec-decode padding, Mamba-aligned splits, mixed
+Subject: [PATCH 12/20] Spec-decode padding, Mamba-aligned splits, mixed
  prefill cap
 
 C2 VLLM_SPEC_PAD_NEW_REQS, C5 split on the Mamba block grid,
@@ -13,7 +13,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 87 insertions(+)
 
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 0eebefeca6..1c6cfe25a8 100644
+index e3b2227431..cdf0da00a9 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -1,12 +1,14 @@

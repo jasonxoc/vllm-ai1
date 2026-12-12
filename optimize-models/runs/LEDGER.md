@@ -18,8 +18,34 @@ This is a quick gate, not a soak.
 | S04 MTP1 | 186 | 197 | 171 / 281-290 | - | 14.5K | 85-88% | rejected (-10%) |
 | S05 no spec | 125 | 125 | 111 / 200 | - | 14.7K | N/A | control |
 
+
+# Block 2 (2026-12-08): vLLM rebase to 70d00f8b31 + updated MTP weights + 200K/240K context
+
+Engine: vLLM 70d00f8b31 + ai1 patches 0001-0020 (src HEAD 92734a5bff), precompiled extensions for 70d00f8b31.
+New MTP weights: HF rev 96ea0a85 at /models/qwen4-35b-a3b-fp8-96ea0a85 (shards 31-33 replaced; all 2741 non-MTP tensors
+in them byte-identical to 4d35041f, all 1565 mtp.* tensors differ; docs record model-docs-96ea0a85.json).
+New workloads: wl/c1-200k.json (195K-token prompts) and wl/c1-240k.json (234K), built with DISTINCT_FILL=1 (padded
+with distinct files, not repeats, so draft acceptance is not inflated). 3 prompts each (code/prose/reasoning), 128 out.
+Failed attempts (no measurement): failed/S07-attempt1 (wrong model path), failed/S07-attempt2 (docs revision gate).
+
+Median decode t/s per request (mean in brackets), draft acceptance:
+| server | 2K/128 | 2K/512 | c=2 per req | 32K | 200K | 240K | accept | verdict |
+|---|---|---|---|---|---|---|---|---|
+| S06 new build, old MTP, MTP2 (E022-E027) | 217 (213) | 223 (225) | 190 (192) | 207 (209) | 200 (201) | 220 (218) | 65-74% | no regression vs S01 (208/219/186/200) |
+| S07 new MTP, MTP2 (E040-E045) | 228 (235) | 233 (239) | 204 (204) | 225 (218) | 223 (226) | 215 (221) | 71-79% | accepted: +5-10% vs S06 |
+| S08 new MTP, MTP3 (E046-E051) | 226 (236) | 239 (236) | 217 (217) | 259 (243) | 214 (229) | 232 (235) | 62-68% | candidate: mean +0 to +11% vs S07, higher variance |
+
+Long context (all servers): PP 13.2-13.3K t/s at 195K and 13.0K t/s at 234K; TTFT 15.2 s and 18.5 s. Decode does not
+drop with context: 200-260 t/s at 195K-234K, same as 2K (hybrid model: only 10 of 40 layers are attention, sparse).
+c=2 aggregate: S06 303-314, S07 ~400 (2x ~204), S08 ~430 t/s.
+MTP3 per-prompt spread is wide (prose 190-209 t/s, code/reasoning up to 276), so 3 prompts per bucket cannot separate
+S07 from S08 reliably. Not yet a production change.
+
+## Next
+- Confirm S08 vs S07 with a repeat (different prompts: new wl offsets) before switching production to MTP3.
+- Production can move to the new MTP weights at MTP2 (S07) now: same main weights, +5-10% decode.
+
 ## Deferred / not yet tested
-- Updated MTP weights (HF rev 96ea0a85, 2026-12-07 "improves generation speed"): 3 shards, ~8.1 GB. Needs a download.
-  Then re-test MTP2 and MTP3 with them.
+- (done in block 2) Updated MTP weights 96ea0a85.
 - `--max-num-batched-tokens` 2048/8192 (and the grid). PP is already ~14K t/s at 2K and 32K.
 - c=4 (max-num-seqs 4), 128K context bucket, power-limit sweep (needs approval), soak and quality gates.

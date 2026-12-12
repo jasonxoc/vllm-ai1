@@ -1,7 +1,7 @@
-From 454e2c1f9f1d66c3f204eb34d19d49793b25f0b9 Mon Sep 17 00:00:00 2001
+From c75737ad38ad00a881b2c624e0e1324c1b113c72 Mon Sep 17 00:00:00 2001
 From: Jason <jasonxoc@gmail.com>
 Date: Mon, 7 Dec 2026 20:03:18 +0000
-Subject: [PATCH 19/19] [Engine] Ignore repeated SIGTERM/SIGINT during
+Subject: [PATCH 19/20] [Engine] Ignore repeated SIGTERM/SIGINT during
  engine-core teardown
 
 When the whole process group is signalled (ai-mode stops engines with SIGTERM to the group), the process manager's own SIGTERM reaches the engine core a second time during shutdown. With SIG_DFL it killed the core before the workers exited and shared memory was unlinked. Ignore repeated signals while shutting down, then restore the defaults; managers still SIGKILL on timeout.
@@ -10,10 +10,10 @@ When the whole process group is signalled (ai-mode stops engines with SIGTERM to
  1 file changed, 14 insertions(+), 6 deletions(-)
 
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index d19fbaf7b9..e91a7e95f4 100644
+index e2caa03e54..27dbbe96b8 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1832,12 +1832,20 @@ class EngineCoreProc(EngineCore):
+@@ -1837,12 +1837,20 @@ class EngineCoreProc(EngineCore):
                  engine_core._send_engine_dead()
              raise e
          finally:

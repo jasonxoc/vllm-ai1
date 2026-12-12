@@ -1,7 +1,7 @@
-From 8c18711e747a4091e99bb274af7f1a647bf7947a Mon Sep 17 00:00:00 2001
+From d2d1bfff155e361906a12a95f164f647fdf186d3 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:23:18 +0000
-Subject: [PATCH 18/19] Mistral parser: silence Pydantic serializer warnings on
+Subject: [PATCH 18/20] Mistral parser: silence Pydantic serializer warnings on
  the grammar dump
 
 Building the tool-call grammar dumps the request's messages and tools. By

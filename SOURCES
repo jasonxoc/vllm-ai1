@@ -1,5 +1,5 @@
 # dir            url                                                              commit
-src              https://github.com/vllm-project/vllm                             2dcc6d11d2d0de81e48590d39b2e34bcd65aa6d0
+src              https://github.com/vllm-project/vllm                             70d00f8b312e253093c9dfde9c6d8d389e97b462
 recipe           https://github.com/2dameneko/vllm-Qwen3.8-Flash-Next-2xCMP170HX   56e13477f3859013cbe3732807cc467f393b23ed
 templates/repo   https://github.com/leonbollerup/qwen-asgard-jinja                7a7b6d20202140593eb1677f43a444d82b68ce19
 asgard           https://github.com/leonbollerup/qwen-asgard-jinja                7a7b6d20202140593eb1677f43a444d82b68ce19

@@ -1,7 +1,7 @@
-From ae7603a00f3a6fc32a8e66206f48d6a4885e19d5 Mon Sep 17 00:00:00 2001
+From fc768f88db4a0906a234ee759ace050d1a3a1cf0 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 04/19] Allow PP>1 with PLE when placement is valid
+Subject: [PATCH 04/20] Allow PP>1 with PLE when placement is valid
 
 Replace the PP=1 refusal with a placement check (rank 0 owns every PLE
 layer) and skip the PLE layer's KV tensor, which has no KV cache group

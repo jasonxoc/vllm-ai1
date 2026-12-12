@@ -1,7 +1,7 @@
-From 70fb663cf762cdad46ed60cf2dadae52e6d4e218 Mon Sep 17 00:00:00 2001
+From 4f75e7e7571d40444dec6e515a45a29c3241fe6f Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 05/19] PLE SSD offload
+Subject: [PATCH 05/20] PLE SSD offload
 
 Serve the PLE table from NVMe (ple_ssd_offload in additional_config):
 PLESSDTable with optional native AIO helper (ple_ssd_io.c), prompt
@@ -26,7 +26,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 vllm/models/qwen4_exp/nvidia/ple_ssd_io.c
 
 diff --git a/tests/models/qwen4_exp/test_ple.py b/tests/models/qwen4_exp/test_ple.py
-index 956fd311f6..03c92b2ea2 100644
+index f7c19b6cc6..f1daf36fb1 100644
 --- a/tests/models/qwen4_exp/test_ple.py
 +++ b/tests/models/qwen4_exp/test_ple.py
 @@ -1,8 +1,10 @@

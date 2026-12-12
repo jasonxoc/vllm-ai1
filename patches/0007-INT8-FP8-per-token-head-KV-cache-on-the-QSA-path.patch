@@ -1,7 +1,7 @@
-From 99a638c902f5a0c2b55cb5a6a262543a40260005 Mon Sep 17 00:00:00 2001
+From ce8d9cc2039bcb59b9e1360beaee1587764504ae Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 07/19] INT8/FP8 per-token-head KV cache on the QSA path
+Subject: [PATCH 07/20] INT8/FP8 per-token-head KV cache on the QSA path
 
 Accept int8_per_token_head/fp8_per_token_head: fp32 scale caches kept
 outside the KV page, store through the core quantizing kernel, QUANT
@@ -572,10 +572,10 @@ index f92fa9d1ea..6bbc56bc21 100644
                  self.kv_cache_torch_dtype != torch.uint8
                  or current_platform.has_device_capability(89)
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 88b83840f6..e14978a3ae 100644
+index ead7113bb2..522e809759 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
-@@ -1404,6 +1404,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1399,6 +1399,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  self.kv_caches,
                  self.kv_cache_config.num_blocks,
                  scheduler_output.kv_cache_block_copies,
