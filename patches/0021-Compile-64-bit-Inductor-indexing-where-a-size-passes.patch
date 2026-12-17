@@ -1,0 +1,160 @@
+From 8862abcda7f325a0300bc40278d83638ca07aa01 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Thu, 17 Dec 2026 04:30:34 +0000
+Subject: [PATCH] [Compile] 64-bit Inductor indexing where a size passes 2**31
+ at max_num_batched_tokens
+
+Inductor chooses 32-bit indexing from the size hint of the trace (a small dummy
+batch) and guards the choice, but vLLM never evaluates guards. A step with more
+tokens then indexes past 2**31 and wraps: on an 8B model with a 2 x 14336
+gate_up, the fused SiLU-and-mul faults (illegal memory access) above 74898
+tokens. Also evaluate every dynamic size at the end of the last compile range,
+and key the compile caches on it.
+---
+ tests/compile/test_index_bound.py | 42 ++++++++++++++++++++++++
+ vllm/compilation/backends.py      | 53 +++++++++++++++++++++++++++++--
+ vllm/compilation/caching.py       |  4 +++
+ 3 files changed, 97 insertions(+), 2 deletions(-)
+ create mode 100644 tests/compile/test_index_bound.py
+
+diff --git a/tests/compile/test_index_bound.py b/tests/compile/test_index_bound.py
+new file mode 100644
+index 0000000000..7bf9504b8a
+--- /dev/null
++++ b/tests/compile/test_index_bound.py
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Inductor indexes in 64 bits where a size passes 2**31 at the largest batch."""
++
++import pytest
++import torch
++import torch._dynamo
++from torch._inductor.utils import run_and_get_code
++
++from vllm.compilation.backends import _index_bound_context
++
++INTERMEDIATE = 14336  # gate_up is 2 x 14336: 32-bit offsets wrap above 74898 rows
++
++
++def _silu_and_mul(x: torch.Tensor) -> torch.Tensor:
++    return torch.nn.functional.silu(x[:, :INTERMEDIATE]) * x[:, INTERMEDIATE:]
++
++
++def _xnumel_types(bound: int | None) -> set[str]:
++    torch._dynamo.reset()
++    x = torch.randn(16, 2 * INTERMEDIATE, device="cuda", dtype=torch.bfloat16)
++    torch._dynamo.mark_dynamic(x, 0)
++    with (
++        _index_bound_context(bound),
++        torch._inductor.config.patch(force_disable_caches=True),
++    ):
++        _, code = run_and_get_code(torch.compile(_silu_and_mul, fullgraph=True), x)
++    lines = "\n".join(code).splitlines()
++    return {
++        "i64" if "'xnumel': 'i64'" in line else "i32"
++        for line in lines
++        if "'xnumel'" in line
++    }
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
++@pytest.mark.parametrize(
++    ("bound", "expected"),
++    [(None, {"i32"}), (65537, {"i32"}), (74898, {"i32"}), (74899, {"i64"})],
++)
++def test_index_dtype_follows_bound(bound: int | None, expected: set[str]) -> None:
++    assert _xnumel_types(bound) == expected
+diff --git a/vllm/compilation/backends.py b/vllm/compilation/backends.py
+index e9e4ed5288..a387058829 100644
+--- a/vllm/compilation/backends.py
++++ b/vllm/compilation/backends.py
+@@ -87,6 +87,49 @@ def make_compiler(
+         return compiler
+ 
+ 
++def _max_dynamic_size(compilation_config: CompilationConfig) -> int | None:
++    """The largest token count a range-compiled graph runs: the end of the last
++    compile range (max_num_batched_tokens), or None without ranges."""
++    endpoints = compilation_config.compile_ranges_endpoints
++    return max(endpoints) if endpoints else None
++
++
++@contextmanager
++def _index_bound_context(bound: int | None) -> Generator[None, None, None]:
++    """Make Inductor use 64-bit indexing where a size reaches 2**31 at `bound`.
++
++    Inductor picks 32-bit indexing from the size hint of the trace (a small
++    dummy batch) and installs a guard that the size stays below 2**31. vLLM
++    never evaluates guards, so a step with more tokens indexes past 2**31 and
++    wraps: e.g. the SiLU-and-mul after a 2 x 14336 gate_up GEMM overflows above
++    74898 tokens (an illegal memory access, or silently wrong rows). Here each
++    dynamic size is also evaluated with every symbol at `bound`. One bound for
++    every range, so graphs that vLLM deduplicates across ranges agree."""
++    if bound is None:
++        yield
++        return
++    import torch._inductor.codegen.simd as simd
++
++    fits_hint = simd.expr_fits_within_32bit
++    int_max = torch.iinfo(torch.int32).max
++
++    def fits(e: Any) -> bool:
++        if not fits_hint(e):
++            return False
++        symbols = getattr(e, "free_symbols", None)
++        if not symbols:
++            return True
++        try:
++            return int(e.xreplace({s: bound for s in symbols})) <= int_max
++        except TypeError:
++            return False
++
++    from unittest.mock import patch
++
++    with patch.object(simd, "expr_fits_within_32bit", fits):
++        yield
++
++
+ class CompilerManager:
+     """A manager to manage the compilation process, including
+     caching the compiled graph, loading the compiled graph,
+@@ -118,14 +161,20 @@ class CompilerManager:
+         return f"[{self.prefix}] " if self.prefix else ""
+ 
+     def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
+-        return self.compiler.compile_factors(vllm_config)
++        factors = self.compiler.compile_factors(vllm_config)
++        # Changes the generated kernels, so artifacts from before do not load.
++        factors["index_bound"] = _max_dynamic_size(self.compilation_config)
++        return factors
+ 
+     @contextmanager
+     def compile_context(self, compile_range: Range) -> Generator[None, None, None]:
+         """Provide compilation context for the duration of compilation to set
+         any torch global properties we want to scope to a single Inductor
+         compilation (e.g. partition rules, pass context)."""
+-        with pass_context(compile_range):
++        with (
++            pass_context(compile_range),
++            _index_bound_context(_max_dynamic_size(self.compilation_config)),
++        ):
+             if self.compilation_config.use_inductor_graph_partition:
+                 with inductor_partition_rule_context(
+                     self.compilation_config.splitting_ops
+diff --git a/vllm/compilation/caching.py b/vllm/compilation/caching.py
+index 0a915e9fd6..04072e97ec 100644
+--- a/vllm/compilation/caching.py
++++ b/vllm/compilation/caching.py
+@@ -594,4 +594,8 @@ def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
+     if envs.VLLM_USE_MEGA_AOT_ARTIFACT:
+         factors.extend(get_inductor_factors())
+ 
++    # 3. Inductor indexes in 64 bits where a size passes 2**31 at the largest
++    # batch (backends._index_bound_context); artifacts from before may not.
++    factors.append("index_bound")
++
+     return factors
+-- 
+2.43.0
+
