@@ -1,4 +1,4 @@
-From 69bdf114a5fb7acf069d894b1a349f5f4c52fe95 Mon Sep 17 00:00:00 2001
+From 5a5041b0373a85f3cbf5d89cf0a300e9ded32d41 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Mon, 7 Dec 2026 20:02:39 +0000
 Subject: [PATCH 16/20] [Model] NemotronH VL: pipeline parallel (SupportsPP)
@@ -32,10 +32,10 @@ index 1ef3ed148f..b0cab89d60 100644
                  return True
          else:
 diff --git a/vllm/model_executor/models/nano_nemotron_vl.py b/vllm/model_executor/models/nano_nemotron_vl.py
-index 9d5cc2af27..ae3d942a4d 100644
+index 332f2a1114..86cf6531e9 100644
 --- a/vllm/model_executor/models/nano_nemotron_vl.py
 +++ b/vllm/model_executor/models/nano_nemotron_vl.py
-@@ -39,6 +39,7 @@ from vllm.model_executor.models.interfaces import (
+@@ -41,6 +41,7 @@ from vllm.model_executor.models.interfaces import (
      SupportsLoRA,
      SupportsMultiModal,
      SupportsMultiModalPruning,
@@ -43,7 +43,7 @@ index 9d5cc2af27..ae3d942a4d 100644
      SupportsReplaySSM,
  )
  from vllm.model_executor.models.module_mapping import MultiModelKeys
-@@ -952,6 +953,7 @@ class NemotronH_Nano_VL_V2(
+@@ -955,6 +956,7 @@ class NemotronH_Nano_VL_V2(
      SupportsMultiModal,
      SupportsMultiModalPruning,
      SupportsLoRA,
@@ -51,7 +51,7 @@ index 9d5cc2af27..ae3d942a4d 100644
      SupportsReplaySSM,
  ):
      supports_mm_device_do_normalize = True
-@@ -1007,6 +1009,11 @@ class NemotronH_Nano_VL_V2(
+@@ -1018,6 +1020,11 @@ class NemotronH_Nano_VL_V2(
                  hf_config=config.text_config,
                  prefix=maybe_prefix(prefix, "language_model"),
              )
@@ -63,7 +63,7 @@ index 9d5cc2af27..ae3d942a4d 100644
          llm_dtype = self.language_model.config.dtype
          assert isinstance(llm_dtype, torch.dtype)
          self.llm_dtype = llm_dtype
-@@ -1689,7 +1696,12 @@ class NemotronH_Nano_VL_V2(
+@@ -1711,7 +1718,12 @@ class NemotronH_Nano_VL_V2(
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
          mm_config = self.model_config.multimodal_config
          assert mm_config is not None

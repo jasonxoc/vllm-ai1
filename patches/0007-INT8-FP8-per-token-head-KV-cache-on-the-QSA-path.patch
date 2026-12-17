@@ -1,4 +1,4 @@
-From ce8d9cc2039bcb59b9e1360beaee1587764504ae Mon Sep 17 00:00:00 2001
+From f7904eb3f654b31e8321d8911ddada9654e4e40c Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 07/20] INT8/FP8 per-token-head KV cache on the QSA path
@@ -12,16 +12,16 @@ block copies (K1).
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  vllm/models/qwen4_exp/nvidia/ops/qsa.py | 166 +++++++++++++++----
- vllm/models/qwen4_exp/nvidia/qsa.py     | 161 ++++++++++++++++---
+ vllm/models/qwen4_exp/nvidia/qsa.py     | 160 ++++++++++++++++---
  vllm/v1/worker/gpu/model_runner.py      |   1 +
  vllm/v1/worker/utils.py                 | 203 +++++++++++++++++++++++-
- 4 files changed, 465 insertions(+), 66 deletions(-)
+ 4 files changed, 465 insertions(+), 65 deletions(-)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-index 725527ac0b..9bfd6e1ba1 100644
+index 0b36bd08a6..5c971ce12c 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-@@ -97,6 +97,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+@@ -103,6 +103,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
      softmax_scale,
      output_scale,
      output_gate_ptr,
@@ -30,7 +30,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      stride_q_row,
      stride_q_head,
      stride_k_block,
-@@ -105,6 +107,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+@@ -111,6 +113,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
      stride_v_block,
      stride_v_token,
      stride_v_head,
@@ -40,7 +40,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      stride_indices_row,
      stride_counts,
      stride_table_req,
-@@ -128,6 +133,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+@@ -134,6 +139,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
      BLOCK_M: tl.constexpr,
      BLOCK_N: tl.constexpr,
      PHYSICAL_BLOCK_STRIDE: tl.constexpr,
@@ -48,7 +48,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      launch_pdl: tl.constexpr = False,
  ) -> None:
      row = tl.program_id(0)
-@@ -208,35 +214,67 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+@@ -214,35 +220,67 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
          valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
          # physical_page * block stride can overflow int32 for large caches.
          safe_page = tl.maximum(physical_page, 0).to(tl.int64)
@@ -144,7 +144,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
          # caches the K dequant scale is already folded into softmax_scale on the
          # host.
-@@ -247,8 +285,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+@@ -253,8 +291,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
          probabilities = tl.where(
              valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
          )
@@ -158,7 +158,7 @@ index 725527ac0b..9bfd6e1ba1 100644
              values,
              acc=accumulator * alpha[:, None],
          )
-@@ -772,8 +814,23 @@ def qsa_sparse_paged_attention(
+@@ -799,8 +841,23 @@ def qsa_sparse_paged_attention(
      head_dim = q.shape[2]
      assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
      assert k_cache.dtype == v_cache.dtype
@@ -183,7 +183,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          assert k_scale is not None and v_scale is not None
          # Host pre-multiply: fold the K dequant scale into the attention scale
          # and pass V's dequant scale as the kernel's output scale.
-@@ -814,8 +871,10 @@ def qsa_sparse_paged_attention(
+@@ -841,8 +898,10 @@ def qsa_sparse_paged_attention(
      if not q.shape[0]:
          return out
  
@@ -196,7 +196,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      ):
          assert positions is not None
          return qsa_fp8.qsa_sparse_paged_decode(
-@@ -847,6 +906,8 @@ def qsa_sparse_paged_attention(
+@@ -874,6 +933,8 @@ def qsa_sparse_paged_attention(
          positions=positions,
          compress_ratio=compress_ratio,
          valid_counts=valid_counts,
@@ -205,7 +205,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      )
  
  
-@@ -866,9 +927,15 @@ def _qsa_sparse_paged_splitk(
+@@ -893,9 +954,15 @@ def _qsa_sparse_paged_splitk(
      positions: torch.Tensor | None,
      compress_ratio: int,
      valid_counts: torch.Tensor | None,
@@ -223,7 +223,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      group_size = q.shape[1] // k_cache.shape[2]
      block_m = triton.next_power_of_2(group_size)
      physical_indices = valid_counts is not None
-@@ -918,6 +985,8 @@ def _qsa_sparse_paged_splitk(
+@@ -945,6 +1012,8 @@ def _qsa_sparse_paged_splitk(
          softmax_scale,
          output_scale,
          output_gate_view,
@@ -232,7 +232,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          q.stride(0),
          q.stride(1),
          k_cache.stride(0),
-@@ -926,6 +995,9 @@ def _qsa_sparse_paged_splitk(
+@@ -953,6 +1022,9 @@ def _qsa_sparse_paged_splitk(
          v_cache.stride(0),
          v_cache.stride(1),
          v_cache.stride(2),
@@ -242,7 +242,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          indices.stride(0),
          positions_or_counts.stride(0),
          block_table.stride(0),
-@@ -951,6 +1023,7 @@ def _qsa_sparse_paged_splitk(
+@@ -978,6 +1050,7 @@ def _qsa_sparse_paged_splitk(
          PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
          if physical_indices
          else 0,
@@ -250,7 +250,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          num_warps=partial_warps,
          num_stages=2,
          launch_pdl=use_pdl,
-@@ -1001,8 +1074,16 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1028,8 +1101,16 @@ def warmup_qsa_sparse_paged_attention(
          else torch.uint8
      )
      cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
@@ -268,7 +268,7 @@ index 725527ac0b..9bfd6e1ba1 100644
          return qsa_fp8.warmup_qsa_fp8_decode(
              kv_cache,
              block_table,
-@@ -1041,6 +1122,15 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1068,6 +1149,15 @@ def warmup_qsa_sparse_paged_attention(
          shape=tuple(value_cache.shape),
          strides=tuple(value_cache.stride()),
      )
@@ -284,7 +284,7 @@ index 725527ac0b..9bfd6e1ba1 100644
      if physical_indices:
          indices_width = selection_width
          indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width))
-@@ -1095,6 +1185,8 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1122,6 +1212,8 @@ def warmup_qsa_sparse_paged_attention(
              1.0,
              1.0,
              output_gate_ptr,
@@ -293,7 +293,7 @@ index 725527ac0b..9bfd6e1ba1 100644
              row_stride,
              head_stride,
              key_cache.stride(0),
-@@ -1103,6 +1195,9 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1130,6 +1222,9 @@ def warmup_qsa_sparse_paged_attention(
              value_cache.stride(0),
              value_cache.stride(1),
              value_cache.stride(2),
@@ -303,7 +303,7 @@ index 725527ac0b..9bfd6e1ba1 100644
              indices_width,
              counts_stride,
              block_table.stride(0),
-@@ -1128,6 +1223,7 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1155,6 +1250,7 @@ def warmup_qsa_sparse_paged_attention(
              PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
              if physical_indices
              else 0,
@@ -312,7 +312,7 @@ index 725527ac0b..9bfd6e1ba1 100644
              num_stages=2,
              launch_pdl=use_pdl,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index f92fa9d1ea..6bbc56bc21 100644
+index d4a17fd84d..36124e2f8d 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
 @@ -60,6 +60,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -368,9 +368,9 @@ index f92fa9d1ea..6bbc56bc21 100644
              )
          self.num_heads = num_heads
          self.head_size = head_size
-@@ -458,12 +476,64 @@ class Qwen4ExpQSAImpl(
-         if self.is_nvfp4 and index_group is not None:
-             raise NotImplementedError("QSA NVFP4 does not support HiSparse")
+@@ -456,12 +474,64 @@ class Qwen4ExpQSAImpl(
+         )
+         self.index_group = index_group
  
 +        # PATCH #16 (kv_int8_qsa): per-(token, head) quantized cache.
 +        self._pth = self.kv_cache_dtype in (
@@ -383,9 +383,9 @@ index f92fa9d1ea..6bbc56bc21 100644
 +
      def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
          """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
-         return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
-             1, 2
-         )
+         return rows.unflatten(
+             -1, (self.num_kv_heads, 2 * self.cache_head_size)
+         ).transpose(1, 2)
  
 +    def _pth_caches(self, kv_cache: torch.Tensor):
 +        """Quantized K/V views [blocks, block_size, heads, head_size] plus their
@@ -433,7 +433,7 @@ index f92fa9d1ea..6bbc56bc21 100644
      def do_kv_cache_update(
          self,
          layer: torch.nn.Module,
-@@ -473,6 +543,25 @@ class Qwen4ExpQSAImpl(
+@@ -471,6 +541,25 @@ class Qwen4ExpQSAImpl(
          slot_mapping: torch.Tensor,
      ) -> None:
          """Scatter K/V using the same layout and scales as the fused writer."""
@@ -459,9 +459,9 @@ index f92fa9d1ea..6bbc56bc21 100644
          cache_head_size = self.cache_head_size
          key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
          if self.is_nvfp4:
-@@ -677,26 +766,34 @@ class Qwen4ExpQSAImpl(
-     ) -> None:
-         if query.shape[0] == 0:
+@@ -693,26 +782,34 @@ class Qwen4ExpQSAImpl(
+                 valid_counts=valid_counts,
+             )
              return
 -        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
          k_scale = v_scale = None
@@ -511,7 +511,7 @@ index f92fa9d1ea..6bbc56bc21 100644
              )
  
          from .ops.qsa import qsa_sparse_paged_attention
-@@ -761,9 +858,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -764,9 +861,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              "fp8",
              "fp8_e4m3",
              "nvfp4",
@@ -525,7 +525,7 @@ index f92fa9d1ea..6bbc56bc21 100644
              )
          if getattr(quant_config, "kv_cache_scheme", None) is not None:
              raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
-@@ -857,13 +957,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -860,13 +960,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
              self.kv_cache_dtype, model_config
          )
@@ -549,7 +549,7 @@ index f92fa9d1ea..6bbc56bc21 100644
              )
          self.kv_sharing_target_layer_name = None
          self.kv_cache = torch.tensor([])
-@@ -908,6 +1014,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -917,6 +1023,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          self.flashinfer_qsa_supported = (
              index_group is None
              and not self.impl.is_nvfp4
@@ -557,25 +557,24 @@ index f92fa9d1ea..6bbc56bc21 100644
              and is_flashinfer_qsa_supported(
                  self.kv_cache_torch_dtype,
                  self.indexer.compress_ratio,
-@@ -920,10 +1027,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -929,9 +1036,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
          # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-         # them take the separate kernels. The fused writer receives an fp8
--        # pointer, which Triton cannot lower below sm_89.
-+        # pointer, which Triton cannot lower below sm_89. It also cannot write
-+        # per-token-head scales, so those caches use do_kv_cache_update.
+         # them take the separate kernels. FP8 caches need Triton fp8 support.
++        # The fused writer cannot write per-token-head scales, so those caches
++        # use do_kv_cache_update.
          self.use_fused_qsa_prepare = (
              self.use_fused_qk_norm_rope_gate
              and self.indexer.use_fused_pre_indexer
 +            and self.kv_cache_dtype not in ("int8_per_token_head", "fp8_per_token_head")
              and (
-                 self.kv_cache_torch_dtype != torch.uint8
-                 or current_platform.has_device_capability(89)
+                 self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+                 or current_platform.supports_fp8()
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index ead7113bb2..522e809759 100644
+index 7ebe6f42d4..1e81b6c45e 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
-@@ -1399,6 +1399,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1476,6 +1476,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  self.kv_caches,
                  self.kv_cache_config.num_blocks,
                  scheduler_output.kv_cache_block_copies,
@@ -584,7 +583,7 @@ index ead7113bb2..522e809759 100644
  
      def gather_batch_req_state(
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index ad0408c955..8b3cc69831 100644
+index 42da093ad6..190c437f3e 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
 @@ -1,6 +1,8 @@
@@ -596,7 +595,7 @@ index ad0408c955..8b3cc69831 100644
  from collections import defaultdict
  from collections.abc import Callable, Iterable, Mapping, Sequence
  from dataclasses import dataclass, field, replace
-@@ -1029,13 +1031,190 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
+@@ -1110,13 +1112,190 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
      tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
  
  
@@ -787,7 +786,7 @@ index ad0408c955..8b3cc69831 100644
  
      indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
      block_views: list[torch.Tensor] = []
-@@ -1105,11 +1284,25 @@ def copy_kv_cache_blocks_inplace(
+@@ -1186,11 +1365,25 @@ def copy_kv_cache_blocks_inplace(
              WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
              BLOCK=block,
          )

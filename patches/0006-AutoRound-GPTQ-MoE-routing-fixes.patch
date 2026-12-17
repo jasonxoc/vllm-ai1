@@ -1,4 +1,4 @@
-From 35d5ce93cc0bc2179cbd94c65fd13949cc96213a Mon Sep 17 00:00:00 2001
+From 5f8c33db04edd3b59112c992fc999a1ca8764f06 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:49 +0000
 Subject: [PATCH 06/20] AutoRound/GPTQ MoE routing fixes
@@ -58,10 +58,10 @@ index 78e8c0fa30..e6df04ce9c 100644
      model_state = object.__new__(Qwen4ExpModelState)
      model_state.uses_ngram_embedding = True
 diff --git a/tests/quantization/test_auto_round.py b/tests/quantization/test_auto_round.py
-index c19cb443ff..14627e29c6 100644
+index 189fea85b8..de87ee6a55 100644
 --- a/tests/quantization/test_auto_round.py
 +++ b/tests/quantization/test_auto_round.py
-@@ -414,6 +414,30 @@ def test_inc_get_quant_method_unquantized_routed_experts_with_model_prefix(
+@@ -462,6 +462,30 @@ def test_inc_get_quant_method_unquantized_routed_experts_with_model_prefix(
      assert method.moe_config is None
  
  
@@ -93,7 +93,7 @@ index c19cb443ff..14627e29c6 100644
      """`model.`-prefixed extra_config entries return None for unhandled
      layer types (non-Linear, non-MoE)."""
 diff --git a/vllm/model_executor/layers/quantization/inc/config_parser.py b/vllm/model_executor/layers/quantization/inc/config_parser.py
-index 2239a14656..3c5e78dad4 100644
+index 19e6d46f23..3cc9c890f0 100644
 --- a/vllm/model_executor/layers/quantization/inc/config_parser.py
 +++ b/vllm/model_executor/layers/quantization/inc/config_parser.py
 @@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
@@ -104,7 +104,7 @@ index 2239a14656..3c5e78dad4 100644
  from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
  
  if TYPE_CHECKING:
-@@ -175,12 +176,22 @@ class INCConfigParser:
+@@ -141,12 +142,22 @@ class INCConfigParser:
                  for name in self._config.block_name_to_quantize
              )
  
@@ -151,10 +151,10 @@ index 5b5d808420..4dad681352 100644
              has_zp = cls.get_from_keys(config, ["zero_point"])
              modules_to_not_convert = cls.get_from_keys_or(
 diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
-index 2203dde8de..760ddb7594 100644
+index 6cfdfd1b22..7405ebb1f5 100644
 --- a/vllm/models/qwen4_exp/common/ngram_embedding.py
 +++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
-@@ -219,6 +219,14 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
+@@ -223,6 +223,14 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
              )
          if quant_config is None:
              return Qwen4ExpPLEUnquantizedEmbeddingMethod()
@@ -170,10 +170,10 @@ index 2203dde8de..760ddb7594 100644
              if quant_config.is_layer_excluded(prefix):
                  return Qwen4ExpPLEUnquantizedEmbeddingMethod()
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 1efb3c131b..a536279571 100644
+index 3c1ac63bd8..7665dacce0 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -166,6 +166,11 @@ def _make_draft_vllm_config(
+@@ -170,6 +170,11 @@ def _make_draft_vllm_config(
                      }
                  )
              )

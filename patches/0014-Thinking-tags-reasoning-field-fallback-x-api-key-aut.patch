@@ -1,4 +1,4 @@
-From ae527c296b5ca9e149c9cd42070e06d49ac606da Mon Sep 17 00:00:00 2001
+From d81fe01fcba838ee15ebd16195cbeaf658e8fb8b Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 14/20] Thinking tags, reasoning field fallback, x-api-key auth

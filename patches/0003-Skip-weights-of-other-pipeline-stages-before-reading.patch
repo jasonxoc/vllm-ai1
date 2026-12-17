@@ -1,4 +1,4 @@
-From 4d7f163fc60a2dc069be8a6815110065ce1ca971 Mon Sep 17 00:00:00 2001
+From c13bc9808625c94fac9f474e8c7242af027a7777 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 03/20] Skip weights of other pipeline stages before reading
@@ -16,7 +16,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 134 insertions(+), 5 deletions(-)
 
 diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
-index a508ac2606..4e31b618c3 100644
+index 04d940386c..020817f4db 100644
 --- a/vllm/model_executor/model_loader/default_loader.py
 +++ b/vllm/model_executor/model_loader/default_loader.py
 @@ -21,8 +21,10 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
@@ -30,7 +30,7 @@ index a508ac2606..4e31b618c3 100644
  )
  from vllm.model_executor.model_loader.weight_utils import (
      download_safetensors_index_file_from_hf,
-@@ -97,6 +99,7 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -98,6 +100,7 @@ class DefaultModelLoader(BaseModelLoader):
          # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
          self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
          self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -38,7 +38,7 @@ index a508ac2606..4e31b618c3 100644
  
          extra_config = load_config.model_loader_extra_config
          if not isinstance(extra_config, dict):
-@@ -380,6 +383,7 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -383,6 +386,7 @@ class DefaultModelLoader(BaseModelLoader):
                          self.load_config.use_tqdm_on_load,
                          self.load_config.safetensors_load_strategy,
                          local_expert_ids=self.local_expert_ids,
@@ -46,7 +46,7 @@ index a508ac2606..4e31b618c3 100644
                          safetensors_prefetch_num_threads=(
                              self.load_config.safetensors_prefetch_num_threads
                          ),
-@@ -462,6 +466,71 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -465,6 +469,71 @@ class DefaultModelLoader(BaseModelLoader):
              "WeightsMapper | None", getattr(model, "hf_to_vllm_mapper", None)
          )
  
@@ -118,7 +118,7 @@ index a508ac2606..4e31b618c3 100644
      def _init_ep_weight_filter(
          self, model: nn.Module, model_config: ModelConfig
      ) -> None:
-@@ -571,6 +640,7 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -574,6 +643,7 @@ class DefaultModelLoader(BaseModelLoader):
  
          self._init_ep_weight_filter(model, model_config)
          self._init_mm_encoder_only_weight_filter(model, model_config)
@@ -218,10 +218,10 @@ index c83d21d62e..1ef3ed148f 100644
          return False
      eid = parse_expert_id(weight_name)
 diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
-index a2cca4577e..d2302e539f 100644
+index b6ac788efc..dade8fe629 100644
 --- a/vllm/model_executor/model_loader/weight_utils.py
 +++ b/vllm/model_executor/model_loader/weight_utils.py
-@@ -1063,6 +1063,7 @@ def safetensors_weights_iterator(
+@@ -1108,6 +1108,7 @@ def safetensors_weights_iterator(
      use_tqdm_on_load: bool,
      safetensors_load_strategy: str | None = None,
      local_expert_ids: set[int] | None = None,
@@ -229,7 +229,7 @@ index a2cca4577e..d2302e539f 100644
      *,
      safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
      safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
-@@ -1158,7 +1159,7 @@ def safetensors_weights_iterator(
+@@ -1203,7 +1204,7 @@ def safetensors_weights_iterator(
              with open(st_file, "rb") as f:
                  state_dict = load(f.read())
              for name, param in state_dict.items():
@@ -238,7 +238,7 @@ index a2cca4577e..d2302e539f 100644
                      yield name, param
          elif safetensors_load_strategy == "torchao":
              # we can't load flattened torchao tensor subclasses directly into the model
-@@ -1175,7 +1176,7 @@ def safetensors_weights_iterator(
+@@ -1220,7 +1221,7 @@ def safetensors_weights_iterator(
              with safe_open(st_file, framework="pt") as f:
                  state_dict = {}
                  for name in f.keys():  # noqa: SIM118
@@ -247,7 +247,7 @@ index a2cca4577e..d2302e539f 100644
                          continue
                      state_dict[name] = f.get_tensor(name)
  
-@@ -1193,7 +1194,7 @@ def safetensors_weights_iterator(
+@@ -1238,7 +1239,7 @@ def safetensors_weights_iterator(
          else:
              with safe_open(st_file, framework="pt") as f:
                  for name in f.keys():  # noqa: SIM118

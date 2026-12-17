@@ -1,4 +1,4 @@
-From aa97f0df8e8e67c443d917b8970c353749639c54 Mon Sep 17 00:00:00 2001
+From c7dbc88613a22e27f046805e2d2dc985b8a982be Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:02:43 +0000
 Subject: [PATCH 17/20] Mistral Large 3 / Small 4 EAGLE under pipeline parallel
@@ -28,10 +28,10 @@ PP=1 behaviour is unchanged.
  3 files changed, 53 insertions(+), 12 deletions(-)
 
 diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
-index e3e419aed3..6c9ff90c56 100644
+index df8aefdd45..f7bba789ef 100644
 --- a/vllm/model_executor/model_loader/default_loader.py
 +++ b/vllm/model_executor/model_loader/default_loader.py
-@@ -502,7 +502,16 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -505,7 +505,16 @@ class DefaultModelLoader(BaseModelLoader):
          # VLLM_PP_LAYER_PARTITION=24,24 get_pp_indices raises (sum 48 != 5), without
          # it the last stage would silently skip the drafter's layers 0-2. MTP drafts
          # live in the target checkpoint and keep the filter.
@@ -50,7 +50,7 @@ index e3e419aed3..6c9ff90c56 100644
              _d3_target is not None
              and model_config is not _d3_target
 diff --git a/vllm/model_executor/models/deepseek_v2.py b/vllm/model_executor/models/deepseek_v2.py
-index 1fa978943c..69a5fe4a20 100644
+index 3a46b74893..cc2ebc2361 100644
 --- a/vllm/model_executor/models/deepseek_v2.py
 +++ b/vllm/model_executor/models/deepseek_v2.py
 @@ -130,6 +130,7 @@ from .utils import (
