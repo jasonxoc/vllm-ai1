@@ -1,4 +1,4 @@
-From f2dff73fbc9e5435f5079e7754553474a40980d7 Mon Sep 17 00:00:00 2001
+From d066ad4850336881230298574e6d1d8cbc23ad11 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 11/20] MTP n-gram lookup front-end (backport of #60615)
@@ -19,10 +19,10 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 vllm/v1/worker/gpu/spec_decode/ngram/lookup.py
 
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index 38e8361ec9..2e5247e512 100644
+index 0f10ce1582..56f38e3d10 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
-@@ -550,6 +550,12 @@ class SpeculativeConfig:
+@@ -554,6 +554,12 @@ class SpeculativeConfig:
      prompt_lookup_min: int | None = Field(default=None, ge=1)
      """Minimum size of ngram token window when using Ngram proposer. Defaults
      to `prompt_lookup_max` if set, otherwise 5."""
@@ -35,7 +35,7 @@ index 38e8361ec9..2e5247e512 100644
  
      # Alternative drafting strategies
      parallel_drafting: bool | None = None
-@@ -1554,7 +1560,17 @@ class SpeculativeConfig:
+@@ -1565,7 +1571,17 @@ class SpeculativeConfig:
              or issubclass(config_cls, DraftModelSpeculatorConfig)
          ):
              self.model = config_cls.default_model(self)
@@ -53,7 +53,7 @@ index 38e8361ec9..2e5247e512 100644
          # The draft checkpoint may have determined the speculator.
          config_cls = get_speculator_config_class(self)
  
-@@ -1623,6 +1639,22 @@ class SpeculativeConfig:
+@@ -1634,6 +1650,22 @@ class SpeculativeConfig:
          """See `SpeculatorConfig.uses_separate_workspace_lane`."""
          return self.speculator_config.uses_separate_workspace_lane
  
@@ -76,7 +76,7 @@ index 38e8361ec9..2e5247e512 100644
      @staticmethod
      def _maybe_override_draft_max_model_len(
          speculative_max_model_len: int | None,
-@@ -2028,6 +2060,27 @@ class SpeculativeConfig:
+@@ -2048,6 +2080,27 @@ class SpeculativeConfig:
              )
          self._verify_draft_eplb_config()
  

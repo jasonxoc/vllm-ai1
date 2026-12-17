@@ -1,4 +1,4 @@
-From fe603b137e780b9cb501f5c5601e3deb196f330a Mon Sep 17 00:00:00 2001
+From 7c511223d8bcb41a2c56b8018af5ade471a91853 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 09/20] Optional W4A16 MTP draft head
@@ -10,15 +10,15 @@ AlexBrandes/vllm 14457f89e).
 
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- vllm/models/qwen4_exp/nvidia/mtp.py           | 111 +++++++++++++++++-
+ vllm/models/qwen4_exp/nvidia/mtp.py           | 109 +++++++++++++++++-
  vllm/v1/worker/gpu/spec_decode/eagle/utils.py |   7 ++
- 2 files changed, 115 insertions(+), 3 deletions(-)
+ 2 files changed, 113 insertions(+), 3 deletions(-)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index cc5ae7edec..aba8be44cc 100644
+index cb7ef94f5d..543d7043df 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -63,6 +63,58 @@ from .model import (
+@@ -67,6 +67,58 @@ from .model import (
      get_qsa_topk_buffer_width,
  )
  
@@ -77,14 +77,17 @@ index cc5ae7edec..aba8be44cc 100644
  
  def _remap_ignored_layers(
      ignored_layers: list[str],
-@@ -471,8 +523,24 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -488,8 +540,25 @@ class Qwen4ExpMTP(
              prefix=maybe_prefix(prefix, "mtp"),
          )
  
+-        # Installed from the target by `load_eagle_model`.
+-        self.lm_head: ParallelLMHead | None = None
++        # Installed from the target by `load_eagle_model`, unless the drafter
++        # keeps its own quantized head (load_eagle_model then skips sharing).
++        self.lm_head: ParallelLMHead | ColumnParallelLinear | None = None
 +        self.draft_head_quantized = False
-         if config.tie_word_embeddings:
-             self.lm_head = self.model.embed_tokens
-+        elif _d1_os.environ.get("VLLM_MTP_DRAFT_HEAD_PATH"):
++        if _d1_os.environ.get("VLLM_MTP_DRAFT_HEAD_PATH"):
 +            # Asgard patch D1: the drafter keeps its own Marlin W4A16 head.
 +            self.lm_head = ColumnParallelLinear(
 +                config.hidden_size,
@@ -99,11 +102,11 @@ index cc5ae7edec..aba8be44cc 100644
 +                "MTP draft lm_head built as W4A16 GPTQ-Marlin head; packed weights from %s",
 +                _d1_os.environ["VLLM_MTP_DRAFT_HEAD_PATH"],
 +            )
-         else:
-             self.lm_head = ParallelLMHead(
-                 config.vocab_size,
-@@ -514,12 +582,46 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-     ) -> torch.Tensor | None:
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+         self.make_empty_intermediate_tensors = (
+@@ -527,10 +596,41 @@ class Qwen4ExpMTP(
+         )
          return self.logits_processor(self.lm_head, hidden_states)
  
 +    def _load_quant_draft_head(self, path: str) -> None:
@@ -135,36 +138,29 @@ index cc5ae7edec..aba8be44cc 100644
 +                _d1_logger.info("MTP draft head: loaded %s shape=%s dtype=%s", key, tuple(tensor.shape), param.dtype)
 +
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-+        drop_head_weights = self.draft_head_quantized
-+
          def remap_weight_names():
              for name, weight in weights:
                  remapped_name = _remap_mtp_weight_name(name)
--                if remapped_name is not None:
--                    yield remapped_name, weight
-+                if remapped_name is None:
-+                    continue
-+                # Asgard patch D1: the quantized head is filled from VLLM_MTP_DRAFT_HEAD_PATH, not the checkpoint.
-+                if drop_head_weights and remapped_name.startswith("lm_head."):
-+                    continue
-+                yield remapped_name, weight
- 
-         mapper = WeightsMapper(
-             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}
-@@ -528,7 +630,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
++                # The checkpoint's head and embedding are never loaded: they are
++                # shared from the target, or (Asgard patch D1) the quantized head
++                # is filled from VLLM_MTP_DRAFT_HEAD_PATH.
+                 if remapped_name is not None and not remapped_name.startswith(
+                     ("lm_head.", "model.embed_tokens.")
+                 ):
+@@ -543,7 +643,10 @@ class Qwen4ExpMTP(
              self,
              ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
          )
 -        return loader.load_weights(remap_weight_names(), mapper=mapper)
 +        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
-+        if drop_head_weights:
++        if self.draft_head_quantized:
 +            self._load_quant_draft_head(_d1_os.environ["VLLM_MTP_DRAFT_HEAD_PATH"])
 +        return loaded
  
  
  __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index bea6da875d..1c3aa8fef2 100644
+index 229c5e299f..8e82214953 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 @@ -1,5 +1,6 @@
@@ -174,7 +170,7 @@ index bea6da875d..1c3aa8fef2 100644
  from typing import Literal
  
  import torch
-@@ -147,6 +148,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -143,6 +144,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
          eagle_model,
          get_target_lm_head(target_model, target_language_model),
          speculative_config.draft_lm_head_quantization,

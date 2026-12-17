@@ -1,4 +1,4 @@
-From c75737ad38ad00a881b2c624e0e1324c1b113c72 Mon Sep 17 00:00:00 2001
+From 72f7bd2ad48bb0888541460b512688d6a3b43370 Mon Sep 17 00:00:00 2001
 From: Jason <jasonxoc@gmail.com>
 Date: Mon, 7 Dec 2026 20:03:18 +0000
 Subject: [PATCH 19/20] [Engine] Ignore repeated SIGTERM/SIGINT during
@@ -10,10 +10,10 @@ When the whole process group is signalled (ai-mode stops engines with SIGTERM to
  1 file changed, 14 insertions(+), 6 deletions(-)
 
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index e2caa03e54..27dbbe96b8 100644
+index 60903a2510..686e404123 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1837,12 +1837,20 @@ class EngineCoreProc(EngineCore):
+@@ -1821,12 +1821,20 @@ class EngineCoreProc(EngineCore):
                  engine_core._send_engine_dead()
              raise e
          finally:

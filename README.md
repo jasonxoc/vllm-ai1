@@ -9,7 +9,7 @@ running on two CMP 170HX cards (sm_80).
 | Path | What it is |
 |---|---|
 | `BASE` | upstream vLLM commit that the patches apply to |
-| `patches/` | every source change, applied in order (0001 to 0020) |
+| `patches/` | every source change, applied in order (0001 to 0021) |
 | `requirements.lock` | exact Python packages in `.venv` (`uv pip freeze`, vLLM itself excluded) |
 | `SOURCES` | third-party repos to clone, each with the commit it's pinned to |
 | `local/recipe-local.patch` | local edits to the `recipe/` clone (`vllm-swift15` runs `recipe/serve/serve.sh`) |
@@ -26,13 +26,14 @@ cd ~/src/vllm
 git clone https://github.com/vllm-project/vllm src
 git -C src checkout -b local-patches "$(cat BASE)"
 for p in patches/*.patch; do git -C src apply --index "$PWD/$p"; done
-git -C src commit -qm "ai0 patches 0001-0020"
+git -C src commit -qm "ai0 patches 0001-0021"
 
 # 2. venv: precompiled CUDA extensions for BASE, then the pinned packages
 uv venv .venv -p 3.12
 VLLM_USE_PRECOMPILED=1 uv pip install --python .venv -e src
 uv pip install --python .venv -r requirements.lock \
     --extra-index-url https://download.pytorch.org/whl/cu132 --index-strategy unsafe-best-match
+uv pip install --python .venv --no-deps -e vllm_looped_qwen38   # Looped Qwen plugin (qwen4-35b-looped)
 
 # 3. third-party clones
 while read -r dir url commit; do
@@ -55,7 +56,7 @@ If `optimization/ple_ssd_io.so` is lost, rebuild it from the C source in the pat
 Commit in `src`, then regenerate the patch for that commit, so that `patches/` still rebuilds
 `src` exactly:
 ```sh
-git -C src format-patch -1 HEAD --start-number 20 -o ../patches
+git -C src format-patch -1 HEAD --start-number 22 -o ../patches
 uv pip freeze --python .venv | grep -v '^-e \|^vllm' > requirements.lock   # if packages changed
 ```
 Check: apply `patches/` to a clean checkout of `BASE` (as in step 1) and compare it with `src`'s

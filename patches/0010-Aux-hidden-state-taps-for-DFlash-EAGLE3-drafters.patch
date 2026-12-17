@@ -1,4 +1,4 @@
-From e800f59a9a0b1a26ef714b26ac3cd59a0e1ec6da Mon Sep 17 00:00:00 2001
+From 2f3130e1cce81509da8254c5a8734c21a2cadfc3 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 10/20] Aux hidden-state taps for DFlash/EAGLE3 drafters
@@ -14,10 +14,10 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 165 insertions(+), 4 deletions(-)
 
 diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
-index 79f85f93b9..0a6914197d 100644
+index 5979ae220c..0a977ec0ac 100644
 --- a/vllm/model_executor/models/config.py
 +++ b/vllm/model_executor/models/config.py
-@@ -1660,10 +1660,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+@@ -1762,10 +1762,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                  "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
              )
          spec_config = vllm_config.speculative_config
@@ -31,7 +31,7 @@ index 79f85f93b9..0a6914197d 100644
              raise NotImplementedError(
                  "Qwen4Exp speculative decoding supports only its native MTP "
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index d6b34a379f..9368283b07 100644
+index d76c263060..eeff2b7ce8 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -100,6 +100,36 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup

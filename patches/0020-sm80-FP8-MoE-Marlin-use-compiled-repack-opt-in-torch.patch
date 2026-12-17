@@ -1,4 +1,4 @@
-From 92734a5bff39e98a3105c958aab2e3b6e40e1096 Mon Sep 17 00:00:00 2001
+From f6add6483b8adf2cc5392386b238b343dae3690f Mon Sep 17 00:00:00 2001
 From: Jason <jasonxoc@gmail.com>
 Date: Tue, 8 Dec 2026 17:50:52 +0000
 Subject: [PATCH 20/20] [sm80] FP8 MoE Marlin: use compiled repack, opt-in
@@ -10,7 +10,7 @@ The CPU torch fallback from patch 0001 repacked every FP8 MoE expert on the CPU 
  1 file changed, 13 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
-index c0073caa79..4083889e6d 100644
+index 17a2969ba3..5984518666 100644
 --- a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
 +++ b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
 @@ -2,6 +2,8 @@
@@ -22,7 +22,7 @@ index c0073caa79..4083889e6d 100644
  import torch
  
  import vllm._custom_ops as ops
-@@ -249,8 +251,18 @@ def prepare_fp8_moe_layer_for_marlin(
+@@ -251,8 +253,18 @@ def prepare_fp8_moe_layer_for_marlin(
              qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
              qweight = qweight.T.contiguous()
  

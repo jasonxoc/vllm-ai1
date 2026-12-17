@@ -1,4 +1,4 @@
-From 4f75e7e7571d40444dec6e515a45a29c3241fe6f Mon Sep 17 00:00:00 2001
+From 3bf6ac8089421ba389bc51f74d005085bc842806 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 05/20] PLE SSD offload
@@ -26,7 +26,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 vllm/models/qwen4_exp/nvidia/ple_ssd_io.c
 
 diff --git a/tests/models/qwen4_exp/test_ple.py b/tests/models/qwen4_exp/test_ple.py
-index f7c19b6cc6..f1daf36fb1 100644
+index 5c9fab0783..2b5f4e8af1 100644
 --- a/tests/models/qwen4_exp/test_ple.py
 +++ b/tests/models/qwen4_exp/test_ple.py
 @@ -1,8 +1,10 @@
@@ -363,10 +363,10 @@ index f7c19b6cc6..f1daf36fb1 100644
      embedding = _make_test_ple_embedding(tp_start=4, tp_end=8)
      destination = torch.ones(4, 2)
 diff --git a/tests/v1/cudagraph/test_breakable_cudagraph.py b/tests/v1/cudagraph/test_breakable_cudagraph.py
-index 68f2a707e1..65502f0140 100644
+index 8f8e0433e0..dd6d7e1cd4 100644
 --- a/tests/v1/cudagraph/test_breakable_cudagraph.py
 +++ b/tests/v1/cudagraph/test_breakable_cudagraph.py
-@@ -468,17 +468,25 @@ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
+@@ -470,17 +470,25 @@ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
      assert log == ["eager", "eager", "eager"]
  
  
@@ -394,7 +394,7 @@ index 68f2a707e1..65502f0140 100644
          # In-place double; stands in for "real" attention work.
          t.mul_(2.0)
  
-@@ -494,7 +502,16 @@ def test_decorator_breaks_when_invoked_inside_capture(cuda_capture_stream):
+@@ -496,7 +504,16 @@ def test_decorator_breaks_when_invoked_inside_capture(cuda_capture_stream):
      # segment actually mutates state during capture.
      x.fill_(0.0)
      cap = BreakableCUDAGraphCapture()
@@ -445,10 +445,10 @@ index d3901a07c0..8deeb0383e 100644
  
          # Weak-ref args: strong refs in the replay lambda pin cudagraph-pool
 diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
-index 4e31b618c3..e3e419aed3 100644
+index 020817f4db..df8aefdd45 100644
 --- a/vllm/model_executor/model_loader/default_loader.py
 +++ b/vllm/model_executor/model_loader/default_loader.py
-@@ -348,7 +348,20 @@ class DefaultModelLoader(BaseModelLoader):
+@@ -351,7 +351,20 @@ class DefaultModelLoader(BaseModelLoader):
                  self.load_config.use_tqdm_on_load,
              )
          elif use_safetensors:
@@ -471,10 +471,10 @@ index 4e31b618c3..e3e419aed3 100644
                      hf_weights_files,
                      self.load_config.use_tqdm_on_load,
 diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
-index 4ae45d6a9e..2203dde8de 100644
+index aa790d052e..6cfdfd1b22 100644
 --- a/vllm/models/qwen4_exp/common/ngram_embedding.py
 +++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
-@@ -68,6 +68,8 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
+@@ -72,6 +72,8 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
      """ETP-sharded PLE table shared by device and pinned-host backends."""
  
      supports_prefetch: ClassVar[bool] = False
@@ -1439,7 +1439,7 @@ index 0000000000..75c5ea3abf
 +  return error;
 +}
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index d66f864e2a..ea43a3e057 100644
+index 7a5f6763fc..d827a44eeb 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -14,6 +14,7 @@ import torch.nn as nn
@@ -1450,7 +1450,7 @@ index d66f864e2a..ea43a3e057 100644
      BreakableCUDAGraphWrapper,
      is_breakable_cudagraph_enabled,
  )
-@@ -192,7 +193,9 @@ class CudaGraphManager:
+@@ -197,7 +198,9 @@ class CudaGraphManager:
          # dispatch() is a plain dict lookup instead of a per-call bisect.
          self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
  
@@ -1461,7 +1461,7 @@ index d66f864e2a..ea43a3e057 100644
          self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
          # The stream of the last capture; graphs replayed inside these ones (in
          # their eager breaks) can capture on it to share the pool's free blocks.
-@@ -517,25 +520,35 @@ class CudaGraphManager:
+@@ -528,25 +531,35 @@ class CudaGraphManager:
                          assert desc not in self.graphs, (
                              f"Graph already captured for {desc}"
                          )

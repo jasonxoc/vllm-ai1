@@ -1,4 +1,4 @@
-From 5def9c4015fb3db6bfaf9b625ba87f325f1429d9 Mon Sep 17 00:00:00 2001
+From 13d1687faf97c5c803d78235aef94b5cb994b1c6 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 08/20] Runtime refusal abliteration (QWEN38_ABLITERATION)
@@ -137,7 +137,7 @@ index 0000000000..27d19bff15
 +        x.sub_(torch.outer(x.reshape(-1, width) @ r, r).view(x.shape))
 +    return x
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 25e71ea355..d6b34a379f 100644
+index 73a75f0d68..d76c263060 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -187,10 +187,10 @@ index 25e71ea355..d6b34a379f 100644
  
  
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index a536279571..cc5ae7edec 100644
+index 7665dacce0..cb7ef94f5d 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -51,6 +51,7 @@ from vllm.models.common.ops.sequence_parallel import (
+@@ -55,6 +55,7 @@ from vllm.models.common.ops.sequence_parallel import (
  from vllm.sequence import IntermediateTensors
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -198,20 +198,20 @@ index a536279571..cc5ae7edec 100644
  from .hyperconnection import GatedResidual, HyperConnectionConfig
  from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
  from .model import (
-@@ -206,6 +207,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
-         self.hc_count = config.hc_count
+@@ -211,6 +212,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
  
-         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
+         # Installed from the target by `load_eagle_model`.
+         self.embed_tokens: VocabParallelEmbedding | None = None
 +        # PATCH (abliteration): the draft embedding branch. Draft layers are the same
 +        # Qwen4ExpDecoderLayer, so their residual writers are already covered.
 +        abliteration.register(self, self.hidden_size, model_config.dtype)
          draft_vllm_config = _make_draft_vllm_config(
              vllm_config,
              self.mtp_start_layer_idx,
-@@ -332,7 +336,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
-                 )
- 
-     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+@@ -340,7 +344,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         assert self.embed_tokens is not None, (
+             "embed_tokens must be shared from the target model before inference"
+         )
 -        return self.embed_tokens(input_ids)
 +        # PATCH (abliteration): the same projection for the draft - otherwise spec-decode
 +        # would diverge from the target (see docs/abliteration.md, pt.5).

@@ -38,7 +38,7 @@ fastapi-cloud-cli==0.29.0
 fastar==0.12.0
 fastsafetensors==0.5.0
 filelock==4.3.3
-flashinfer-python==0.7.6.post1
+flashinfer-python==0.7.7
 frozenlist==1.8.0
 fsspec==2026.9.0
 googleapis-common-protos==1.76.0
@@ -71,6 +71,7 @@ markupsafe==3.0.4
 mcp==2.3.0
 mcp-types==2.3.0
 mdurl==0.1.2
+meteorjson==3.13.0
 mistral-common==1.13.1
 ml-dtypes==0.7.0
 model-hosting-container-standards==0.1.16
@@ -146,7 +147,7 @@ pydantic-extra-types==2.11.1
 pydantic-settings==2.16.4
 pygments==2.21.0
 pyjwt==2.15.1
-pynvvideocodec==2.2.4
+pynvvideocodec==3.0.0
 pytest==9.2.0
 pytest-asyncio==1.5.0
 pytest-forked==1.7.5

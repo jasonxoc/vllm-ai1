@@ -1,4 +1,4 @@
-From d2d1bfff155e361906a12a95f164f647fdf186d3 Mon Sep 17 00:00:00 2001
+From 6de3acb5aa226399906c74bff0f0cf156fe9a005 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Fri, 13 Nov 2026 07:23:18 +0000
 Subject: [PATCH 18/20] Mistral parser: silence Pydantic serializer warnings on

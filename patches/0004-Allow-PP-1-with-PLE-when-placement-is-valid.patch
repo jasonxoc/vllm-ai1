@@ -1,4 +1,4 @@
-From fc768f88db4a0906a234ee759ace050d1a3a1cf0 Mon Sep 17 00:00:00 2001
+From 5441e18a1382b700b1f8c7fdba2d210d7378df50 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
 Subject: [PATCH 04/20] Allow PP>1 with PLE when placement is valid
@@ -51,10 +51,10 @@ index 7c8dbfa2f7..4959e23224 100644
          if self.ngram_context_len <= 0:
              raise ValueError("N-gram embedding requires context length >= 1.")
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index 072ddc4cae..ad0408c955 100644
+index 6cacee9abe..42da093ad6 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
-@@ -625,6 +625,18 @@ def allocate_kv_cache(
+@@ -706,6 +706,18 @@ def allocate_kv_cache(
  
      kv_caches: dict[str, torch.Tensor] = {}
      for tensor in kv_cache_config.kv_cache_tensors:
