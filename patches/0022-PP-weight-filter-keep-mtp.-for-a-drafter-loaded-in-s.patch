@@ -1,0 +1,143 @@
+From d59000f1d217d5bc7fd49ad64030c9ed22eaf83a Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Thu, 17 Dec 2026 07:44:25 +0000
+Subject: [PATCH] PP weight filter: keep mtp.* for a drafter loaded in
+ single_pp_stage
+
+Patch 0003's filter read the stage from get_pp_group(). Speculative decoding
+builds the MTP drafter on the last PP rank inside single_pp_stage(), where
+that group has one rank (rank 0), so the filter took the drafter for stage 0
+of pp_size, skipped every mtp.* tensor, and the drafter ran on zero weights:
+it proposed token 0 every step and acceptance was 0% for every MTP model
+under PP (qwen35-122b 0/398; qwen35-35b 73% at PP=1, 1/396 at PP=2).
+
+In single_pp_stage the filter now keeps mtp.* and skips all of the target's
+hidden layers (the drafter needs none of them). After: qwen35-35b PP=2 79%,
+qwen35-122b 83%; 122b c1-2k-512 154 t/s at c=1, accept 81%.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../model_loader/test_pp_weight_filter.py     | 82 +++++++++++++++++++
+ .../model_loader/default_loader.py            | 17 ++++
+ 2 files changed, 99 insertions(+)
+ create mode 100644 tests/model_executor/model_loader/test_pp_weight_filter.py
+
+diff --git a/tests/model_executor/model_loader/test_pp_weight_filter.py b/tests/model_executor/model_loader/test_pp_weight_filter.py
+new file mode 100644
+index 0000000000..f25a2a0fba
+--- /dev/null
++++ b/tests/model_executor/model_loader/test_pp_weight_filter.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""PP weight filter (patch 0003) for a drafter loaded inside single_pp_stage().
++
++Speculative decoding builds an MTP drafter whole on the last PP rank, inside
++single_pp_stage(), where get_pp_group() is a one-rank group (rank 0, last).
++The filter must not read the target's stage from that group: it did, saw
++rank 0 of 2, decided the stage does not own mtp.*, and the drafter ran on
++zero weights (0% acceptance under PP).
++"""
++
++from types import SimpleNamespace
++from unittest import mock
++
++from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
++from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
++
++CKPT = "/models/target"
++
++
++def _model_config():
++    return SimpleNamespace(
++        model=CKPT, hf_text_config=SimpleNamespace(num_hidden_layers=40)
++    )
++
++
++def _vllm_config(model_config):
++    spec = SimpleNamespace(target_model_config=model_config)
++    return SimpleNamespace(
++        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
++        speculative_config=spec,
++        model_config=model_config,
++    )
++
++
++def _run_filter(draft_config, target_config, pp_group, single_stage):
++    loader = DefaultModelLoader.__new__(DefaultModelLoader)
++    loader.local_layers = None
++    with (
++        mock.patch(
++            "vllm.config.get_current_vllm_config",
++            return_value=_vllm_config(target_config),
++        ),
++        mock.patch("vllm.distributed.get_pp_group", return_value=pp_group),
++        mock.patch(
++            "vllm.distributed.parallel_state.in_single_pp_stage",
++            return_value=single_stage,
++        ),
++        mock.patch(
++            "vllm.distributed.utils.get_pp_indices",
++            side_effect=lambda n, rank, size: (rank * n // size, (rank + 1) * n // size),
++        ),
++    ):
++        loader._init_pp_weight_filter(draft_config)
++    return loader.local_layers
++
++
++def test_mtp_drafter_in_single_pp_stage_keeps_mtp_weights():
++    target = _model_config()
++    draft = _model_config()  # MTP: same checkpoint, a different ModelConfig
++    single = SimpleNamespace(rank_in_group=0, world_size=1, is_last_rank=True)
++    local = _run_filter(draft, target, single, single_stage=True)
++    assert local is not None
++    assert local.owns_mtp
++    assert not should_skip_weight("mtp.fc.weight", None, local)
++    assert not should_skip_weight("mtp.layers.0.mlp.gate.weight", None, local)
++    assert not should_skip_weight("model.language_model.embed_tokens.weight", None, local)
++    # The drafter never needs the target's hidden layers: still skipped unread.
++    assert should_skip_weight("model.language_model.layers.3.mlp.gate.weight", None, local)
++    assert should_skip_weight("model.language_model.layers.30.mlp.gate.weight", None, local)
++
++
++def test_target_stages_unchanged():
++    target = _model_config()
++    first = SimpleNamespace(rank_in_group=0, world_size=2, is_last_rank=False)
++    last = SimpleNamespace(rank_in_group=1, world_size=2, is_last_rank=True)
++    l0 = _run_filter(target, target, first, single_stage=False)
++    l1 = _run_filter(target, target, last, single_stage=False)
++    assert (l0.layers, l0.owns_mtp) == (range(0, 20), False)
++    assert (l1.layers, l1.owns_mtp) == (range(20, 40), True)
++    assert should_skip_weight("mtp.fc.weight", None, l0)
++    assert not should_skip_weight("mtp.fc.weight", None, l1)
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index f7bba789ef..9762270a9d 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -539,6 +539,23 @@ class DefaultModelLoader(BaseModelLoader):
+             return
+ 
+         from vllm.distributed import get_pp_group
++        from vllm.distributed import parallel_state
++
++        if parallel_state.in_single_pp_stage():
++            # A drafter from the target checkpoint (MTP), built whole on the last
++            # PP rank inside single_pp_stage(). get_pp_group() is then a one-rank
++            # group (rank 0), so it cannot tell which target stage this is; read
++            # as rank 0 of pp_size it dropped every mtp.* tensor and the drafter
++            # ran on zero weights (0% acceptance under PP). The drafter needs
++            # mtp.* (plus embed/lm_head, which carry no layer id) and none of the
++            # target's hidden layers.
++            self.local_layers = LocalLayerIds(range(0), owns_mtp=True)
++            logger.info(
++                "PP weight filter: drafter %s in single_pp_stage keeps mtp.* and "
++                "skips the target's hidden layers",
++                model_config.model,
++            )
++            return
+ 
+         pp_rank = get_pp_group().rank_in_group
+         self.local_layers = compute_local_layer_ids(
+-- 
+2.43.0
+
