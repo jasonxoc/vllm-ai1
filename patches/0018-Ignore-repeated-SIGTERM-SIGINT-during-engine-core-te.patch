@@ -1,0 +1,45 @@
+From f093a9632f3b1c357c5c775b4f303e1f1824b91e Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Mon, 7 Dec 2026 20:03:18 +0000
+Subject: [PATCH 18/23] Ignore repeated SIGTERM/SIGINT during engine-core
+ teardown
+
+When the whole process group is signalled (ai-mode stops engines with SIGTERM to the group), the process manager's own SIGTERM reaches the engine core a second time during shutdown. With SIG_DFL it killed the core before the workers exited and shared memory was unlinked. Ignore repeated signals while shutting down, then restore the defaults; managers still SIGKILL on timeout.
+---
+ vllm/v1/engine/core.py | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index fc956a5f19..a5db3b0035 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1841,12 +1841,20 @@ class EngineCoreProc(EngineCore):
+                 engine_core._send_engine_dead()
+             raise e
+         finally:
+-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+-            signal.signal(signal.SIGINT, signal.SIG_DFL)
+-            if signal_callback is not None:
+-                signal_callback.stop()
+-            if engine_core is not None:
+-                engine_core.shutdown()
++            # Ignore repeated signals during teardown. When the whole process
++            # group is signalled, the process manager's own SIGTERM arrives here
++            # second; with SIG_DFL it would kill us before the workers exit and
++            # shared memory is unlinked. Managers still SIGKILL on timeout.
++            signal.signal(signal.SIGTERM, signal.SIG_IGN)
++            signal.signal(signal.SIGINT, signal.SIG_IGN)
++            try:
++                if signal_callback is not None:
++                    signal_callback.stop()
++                if engine_core is not None:
++                    engine_core.shutdown()
++            finally:
++                signal.signal(signal.SIGTERM, signal.SIG_DFL)
++                signal.signal(signal.SIGINT, signal.SIG_DFL)
+             if clean_shutdown:
+                 from vllm.platforms import current_platform
+ 
+-- 
+2.43.0
+

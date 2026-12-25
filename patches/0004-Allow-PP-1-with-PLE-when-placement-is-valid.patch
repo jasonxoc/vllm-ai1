@@ -1,7 +1,7 @@
-From 5441e18a1382b700b1f8c7fdba2d210d7378df50 Mon Sep 17 00:00:00 2001
+From 6538a24e172324bf97800619ec3ea3a269ad3578 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 04/20] Allow PP>1 with PLE when placement is valid
+Subject: [PATCH 04/23] Allow PP>1 with PLE when placement is valid
 
 Replace the PP=1 refusal with a placement check (rank 0 owns every PLE
 layer) and skip the PLE layer's KV tensor, which has no KV cache group
@@ -10,8 +10,8 @@ under PP>1 (vllm#54709).
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  vllm/models/qwen4_exp/nvidia/model_state.py | 26 +++++++++++++++++++++
- vllm/v1/worker/utils.py                     | 12 ++++++++++
- 2 files changed, 38 insertions(+)
+ vllm/v1/worker/utils.py                     |  8 +++++++
+ 2 files changed, 34 insertions(+)
 
 diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
 index 7c8dbfa2f7..4959e23224 100644
@@ -51,28 +51,25 @@ index 7c8dbfa2f7..4959e23224 100644
          if self.ngram_context_len <= 0:
              raise ValueError("N-gram embedding requires context length >= 1.")
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index 6cacee9abe..42da093ad6 100644
+index b779b3118b..e8ef988805 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
-@@ -706,6 +706,18 @@ def allocate_kv_cache(
+@@ -637,7 +637,15 @@ def allocate_kv_cache(
  
      kv_caches: dict[str, torch.Tensor] = {}
      for tensor in kv_cache_config.kv_cache_tensors:
 +        # PATCH (vllm#54709): under PP>1 the PLE layer has a KV tensor but no
 +        # kv_cache_group. It holds no KV cache, so skip it.
-+        layer_name = tensor.layers[0]
-+        if not any(
-+            layer_name in group.layer_names
-+            for group in kv_cache_config.kv_cache_groups
-+        ):
+         first_layer = tensor.layers[0]
++        if first_layer not in kv_cache_config.group_id_by_layer:
 +            logger.debug(
 +                "KV: skip tensor for layer %r - not in any kv_cache_group",
-+                layer_name,
++                first_layer,
 +            )
 +            continue
-         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+         group_id = kv_cache_config.group_id_by_layer[first_layer]
+         spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
          if not spec.has_layer_views:
-             kv_caches.update((name, buf) for name in tensor.layers)
 -- 
 2.43.0
 

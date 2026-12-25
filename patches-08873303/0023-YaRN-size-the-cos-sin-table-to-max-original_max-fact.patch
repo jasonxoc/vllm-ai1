@@ -1,0 +1,62 @@
+From aa5cd7882eaaac6709d612bff14ef978b96478cd Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Fri, 18 Dec 2026 00:38:06 +0000
+Subject: [PATCH] YaRN: size the cos/sin table to max(original_max * factor,
+ max_position)
+
+A config max_position_embeddings above original_max * factor (raised with
+--hf-overrides to serve past the trained window, e.g. gpt-oss-120b at 163840)
+indexed past the table: device-side assert in reshape_and_cache at position
+131072. The table now covers max_position; the frequencies do not depend on
+it, so the positions below original_max * factor are unchanged.
+---
+ .../layers/rotary_embedding/__init__.py               |  1 +
+ .../layers/rotary_embedding/yarn_scaling_rope.py      | 11 ++++++++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/model_executor/layers/rotary_embedding/__init__.py b/vllm/model_executor/layers/rotary_embedding/__init__.py
+index 20aba7c23d..bb6c654f37 100644
+--- a/vllm/model_executor/layers/rotary_embedding/__init__.py
++++ b/vllm/model_executor/layers/rotary_embedding/__init__.py
+@@ -262,6 +262,7 @@ def get_rope(
+                 scaling_factor,
+                 dtype,
+                 **extra_kwargs,
++                cache_max_position=max_position,
+             )
+     elif scaling_type in ["deepseek_yarn", "deepseek_llama_scaling"]:
+         scaling_factor = rope_parameters["factor"]
+diff --git a/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py b/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
+index 01fbf0b2c5..7ad7685783 100644
+--- a/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
++++ b/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
+@@ -29,8 +29,13 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
+         mscale_all_dim: float | None = None,
+         attention_factor: float | None = None,
+         truncate: bool = True,
++        cache_max_position: int = 0,
+     ) -> None:
+         self.scaling_factor = scaling_factor
++        # Positions the cos/sin table covers beyond original_max * factor (e.g. a
++        # config max_position_embeddings raised via --hf-overrides). Frequencies
++        # do not depend on it, so positions below original_max * factor are unchanged.
++        self.cache_max_position = cache_max_position
+         self.beta_fast = beta_fast
+         self.beta_slow = beta_slow
+         self.truncate = truncate
+@@ -76,7 +81,11 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
+     def _compute_cos_sin_cache(self) -> torch.Tensor:
+         inv_freq = self._compute_inv_freq(self.scaling_factor)
+         t = torch.arange(
+-            self.max_position_embeddings * self.scaling_factor, dtype=torch.float32
++            max(
++                self.max_position_embeddings * self.scaling_factor,
++                self.cache_max_position,
++            ),
++            dtype=torch.float32,
+         )
+         freqs = torch.einsum("i,j -> ij", t, inv_freq)
+         cos = freqs.cos() * self.mscale
+-- 
+2.43.0
+

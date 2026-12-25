@@ -1,0 +1,760 @@
+From 192f8e60deca21f5de539d92f6336c2b082b3757 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Wed, 23 Dec 2026 19:21:16 +0000
+Subject: [PATCH] Mistral5 (NemoChonk) on sm_80: lift the SM90 gate, INT8/INT4
+ linears, BF16 indexer, Triton MQA-logits fallback
+
+Port of nemochonk-sm80.patch from akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-W4A16-INT4
+(paths mistral_large5 -> mistral5, Mistral5QuantConfig), plus its sparse_attn_indexer warmup guard
+for newer builds. The ML5_DUMP_LINEARS debug hook is dropped. The MTP head drops the INT8/INT4
+linear scheme (its linears are BF16 in those checkpoints; the routed experts stay MXFP4).
+---
+ .../layers/sparse_attn_indexer.py             |  16 ++-
+ vllm/models/mistral/mistral5/nvidia/gdp.py    |  10 +-
+ vllm/models/mistral/mistral5/nvidia/model.py  |   5 +-
+ vllm/models/mistral/mistral5/nvidia/mtp.py    |   5 +
+ .../mistral/mistral5/nvidia/sm80_fp8.py       |  88 ++++++++++++
+ .../mistral5/nvidia/sparse_mqa_fp8_cache.py   |  19 ++-
+ .../mistral5/nvidia/sparse_mqa_triton.py      | 125 ++++++++++++++----
+ vllm/models/mistral/mistral5/quant_config.py  |  24 +++-
+ vllm/transformers_utils/configs/mistral.py    |  17 +++
+ vllm/utils/deep_gemm.py                       |  16 ++-
+ vllm/utils/sm80_indexer.py                    |  81 ++++++++++++
+ 11 files changed, 363 insertions(+), 43 deletions(-)
+ create mode 100644 vllm/models/mistral/mistral5/nvidia/sm80_fp8.py
+ create mode 100644 vllm/utils/sm80_indexer.py
+
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index 87fc86e39e..dcc7fc5839 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -1579,10 +1579,20 @@ class SparseAttnIndexer(CustomOp):
+             )
+ 
+             pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+-            _PACK_SEQ_TRITON_KERNEL.register_warmup(
+-                dtype=pack_dtype,
+-                pad_value=0 if use_fp4_cache else -float("inf"),
++            # SM 8.0 has no fp8e4nv in Triton, so an FP8 pack kernel cannot be
++            # compiled there at all -- warming it aborts startup. The indexer
++            # runs through vllm.utils.sm80_indexer on those cards instead of
++            # this Triton path, so there is nothing to warm.
++            _sm80_no_fp8 = (
++                torch.cuda.is_available()
++                and torch.cuda.get_device_capability() < (8, 9)
++                and pack_dtype != torch.uint8
+             )
++            if not _sm80_no_fp8:
++                _PACK_SEQ_TRITON_KERNEL.register_warmup(
++                    dtype=pack_dtype,
++                    pad_value=0 if use_fp4_cache else -float("inf"),
++                )
+             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+ 
+             if current_platform.is_rocm():
+diff --git a/vllm/models/mistral/mistral5/nvidia/gdp.py b/vllm/models/mistral/mistral5/nvidia/gdp.py
+index 26a61c066e..2f40681aa6 100644
+--- a/vllm/models/mistral/mistral5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral5/nvidia/gdp.py
+@@ -640,6 +640,12 @@ def compute_log_decay(
+     return log_decay
+ 
+ 
++
++def _linears_qc(vllm_config):
++    """Quant config for GDP projections: only INT8/INT4 linear builds quantize them."""
++    qc = vllm_config.quant_config
++    return qc if getattr(qc, "linears_ct", None) is not None else None
++
+ class MistralGDPAttention(GatedDeltaNetAttention):
+     """Gated DeltaNet with Householder products (Gated DeltaProduct)."""
+ 
+@@ -691,7 +697,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             hidden_size,
+             [self.q_dim, self.k_dim, self.v_dim, self.output_dim],
+             bias=False,
+-            quant_config=None,
++            quant_config=_linears_qc(vllm_config),
+             prefix=f"{prefix}.wqkv_gate",
+         )
+         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
+@@ -724,7 +730,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             bias=False,
+             input_is_parallel=True,
+             reduce_results=reduce_results,
+-            quant_config=None,
++            quant_config=_linears_qc(vllm_config),
+             prefix=f"{prefix}.o_proj",
+         )
+ 
+diff --git a/vllm/models/mistral/mistral5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+index 5bfee827c1..9020ea8e54 100644
+--- a/vllm/models/mistral/mistral5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -721,7 +721,7 @@ def prepare_mistral5_weights(
+     stored in BF16 next to their `qscale_weight`."""
+     mxfp8_layers: set[str] = set()
+     for name, module in root.named_modules():
+-        if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
++        if isinstance(module, LinearBase) and getattr(getattr(module, "weight", None), "dtype", None) == MXFP8_VALUE_DTYPE:
+             parent, dot, leaf = name.rpartition(".")
+             shards = packed_modules_mapping.get(leaf, [leaf])
+             mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
+@@ -733,6 +733,9 @@ def prepare_mistral5_weights(
+             continue
+         layer, _, leaf = mapped_name.rpartition(".")
+         if layer not in mxfp8_layers:
++            # SM80 patch: a BF16 linear keeps no serving-time FP8 scale.
++            if raw_name.endswith(".qscale_weight") and leaf in ("qscale_weight", "weight_scale"):
++                continue
+             yield mapped_name, tensor
+         elif layer not in pending:
+             # The loader may reuse the tensor's memory once it yields the next one.
+diff --git a/vllm/models/mistral/mistral5/nvidia/mtp.py b/vllm/models/mistral/mistral5/nvidia/mtp.py
+index e9c0df0ab2..1a370c7aac 100644
+--- a/vllm/models/mistral/mistral5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mtp.py
+@@ -330,6 +330,11 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         draft_model_config.max_model_len = target_model_config.max_model_len
+ 
+         draft_quant_config = get_draft_quant_config(vllm_config)
++        if getattr(draft_quant_config, "linears_ct", None) is not None:
++            # SM80 patch: INT8/INT4 linear builds leave the MTP head's linears in BF16
++            # (it never runs in a calibration pass); its routed experts stay MXFP4.
++            draft_quant_config = copy.copy(draft_quant_config)
++            draft_quant_config.linears_ct = None
+         if draft_quant_config is not None:
+             configure_quant_config(draft_quant_config, type(self))
+ 
+diff --git a/vllm/models/mistral/mistral5/nvidia/sm80_fp8.py b/vllm/models/mistral/mistral5/nvidia/sm80_fp8.py
+new file mode 100644
+index 0000000000..f2c593fb3f
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/sm80_fp8.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E4M3 <-> float conversion in integer arithmetic, for SM 8.0.
++
++Triton below SM 8.9 has no `fp8e4nv` type, so a kernel that converts an
++`fp8_ds_mla` KV row with `.to(tl.float8e4nv)` or loads it through a
++`float8_e4m3fn` pointer fails to compile:
++
++    ValueError: type fp8e4nv not supported in this architecture.
++    The supported fp8 dtypes are ('fp8e4b15', 'fp8e5')
++
++Nothing about the *format* needs hardware support, though: E4M3 is 1 sign bit, 4
++exponent bits (bias 7) and 3 mantissa bits, so it converts with shifts and masks.
++These two helpers do that, letting the sparse-MQA kernels keep an FP8 KV cache on
++Ampere -- worth about 1.94x the context per byte, since a cached row is then 528
++bytes instead of 1024.
++
++Both directions are bit-exact against PyTorch's own `float8_e4m3fn` conversion
++(see `scripts/test_sm80_fp8.py`): E4M3 carries 4 significant bits, so every finite
++value is exact in BF16 and in FP32, and the quantizer rounds to nearest even like
++the hardware does.
++
++The two E4M3 NaN encodings (0x7F, 0xFF) are not handled: the writer clamps to
+++-448, so they never reach the cache.
++"""
++
++import functools
++
++import torch
++import triton
++import triton.language as tl
++
++
++@functools.lru_cache(maxsize=1)
++def sm80_fp8_fallback() -> bool:
++    """Whether this device needs the integer path (CUDA below SM 8.9)."""
++    if not torch.cuda.is_available():
++        return False
++    return torch.cuda.get_device_capability() < (8, 9)
++
++
++@triton.jit
++def e4m3_bits_to_f32(b):
++    """Raw E4M3 bytes -> FP32. Zero bytes map to +0.0, so a masked load may
++    use `other=0`."""
++    x = b.to(tl.int32)
++    sign = (x >> 7) & 1
++    exp4 = (x >> 3) & 0x0F
++    man3 = x & 0x07
++    # Normal: rebias the exponent (7 -> 127) and left-align the mantissa.
++    bits = (sign << 31) | ((exp4 + 120) << 23) | (man3 << 20)
++    norm = bits.to(tl.float32, bitcast=True)
++    # Subnormal (exp4 == 0): man3 * 2^-9, exact in FP32 and in BF16.
++    sub = man3.to(tl.float32) * 0.001953125
++    sub = tl.where(sign == 1, -sub, sub)
++    return tl.where(exp4 == 0, sub, norm)
++
++
++@triton.jit
++def f32_to_e4m3_bits(x):
++    """FP32 in [-448, 448] -> raw E4M3 bytes, round-to-nearest-even."""
++    bits = x.to(tl.float32).to(tl.int32, bitcast=True)
++    sign = (bits >> 24) & 0x80
++    mag = bits & 0x7FFFFFFF
++    e32 = mag >> 23
++    m23 = mag & 0x7FFFFF
++    # Normal: drop 20 mantissa bits, rounding to nearest even.
++    m3 = m23 >> 20
++    rem = m23 & 0xFFFFF
++    up = (rem > 0x80000) | ((rem == 0x80000) & ((m3 & 1) == 1))
++    m3 = m3 + up.to(tl.int32)
++    e4 = e32 - 120
++    carry = m3 > 7  # rounding overflowed the mantissa
++    m3 = tl.where(carry, 0, m3)
++    e4 = tl.where(carry, e4 + 1, e4)
++    norm = sign | (e4 << 3) | m3
++    # Subnormal (|x| < 2^-6): a multiple of 2^-9, again nearest-even.
++    a = tl.abs(x).to(tl.float32) * 512.0
++    fl = tl.floor(a)
++    fr = a - fl
++    step = tl.where((fr > 0.5) | ((fr == 0.5) & ((fl.to(tl.int32) & 1) == 1)), 1.0, 0.0)
++    # Rounding may carry 7 -> 8, which is exactly the smallest normal (0x08):
++    # E4M3 runs continuously from the largest subnormal into it, so the byte is
++    # already right and must not be clamped back down to 7.
++    sub = sign | tl.minimum(fl + step, 8.0).to(tl.int32)
++    out = tl.where(e4 >= 1, norm, sub)
++    # The callers clamp first, so this only guards against a rounding carry at 448.
++    out = tl.where(e4 > 15, sign | 0x7E, out)
++    return out.to(tl.uint8)
+diff --git a/vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py
+index 9401c60c58..3bdbe1096e 100644
+--- a/vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py
++++ b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_fp8_cache.py
+@@ -11,6 +11,10 @@ import math
+ 
+ import torch
+ 
++from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
++    f32_to_e4m3_bits,
++    sm80_fp8_fallback,
++)
+ from vllm.triton_utils import tl, triton
+ 
+ FP8_ROW_BYTES = 528
+@@ -32,6 +36,7 @@ def _write_fp8_rows_kernel(
+     HEAD_SIZE: tl.constexpr,
+     GROUP: tl.constexpr,
+     ROW_BYTES: tl.constexpr,
++    SM80: tl.constexpr,
+ ) -> None:
+     token = tl.program_id(0).to(tl.int64)
+     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
+@@ -58,11 +63,14 @@ def _write_fp8_rows_kernel(
+                 tl.float32, bitcast=True
+             )
+             quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+-            tl.store(
+-                row + part * HEAD_SIZE + group * GROUP + cols,
+-                quant.to(tl.uint8, bitcast=True),
+-            )
++            clamped = tl.clamp(x * quant_scale, -448.0, 448.0)
++            if SM80:
++                # Triton has no fp8e4nv below SM 8.9; build the bytes with shifts
++                # and masks instead, to the same nearest-even result.
++                quant_bytes = f32_to_e4m3_bits(clamped)
++            else:
++                quant_bytes = clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
++            tl.store(row + part * HEAD_SIZE + group * GROUP + cols, quant_bytes)
+             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
+ 
+ 
+@@ -109,5 +117,6 @@ def write_fp8_rows(
+         HEAD_SIZE=_HEAD_SIZE,
+         GROUP=_GROUP,
+         ROW_BYTES=FP8_ROW_BYTES,
++        SM80=sm80_fp8_fallback(),
+         num_warps=1,
+     )
+diff --git a/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
+index 3a25746065..4b853bf68c 100644
+--- a/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral5/nvidia/sparse_mqa_triton.py
+@@ -19,6 +19,10 @@ import functools
+ 
+ import torch
+ 
++from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
++    e4m3_bits_to_f32,
++    sm80_fp8_fallback,
++)
+ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
+     FP8_ROW_BYTES,
+ )
+@@ -140,6 +144,7 @@ def _compute_fp8_tile(
+     BLOCK_H: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     GROUP_SIZE: tl.constexpr,
++    SM80: tl.constexpr,
+ ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
+     """Direct FP8 `fp8_ds_mla` sparse MQA loop.
+ 
+@@ -182,16 +187,34 @@ def _compute_fp8_tile(
+             (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
+         )
+ 
+-        k0 = tl.load(
+-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
+-            mask=mask_kv[None, :],
+-            other=0.0,
+-        ).to(q0.dtype)
+-        k1 = tl.load(
+-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
+-            mask=mask_kv[None, :],
+-            other=0.0,
+-        ).to(q0.dtype)
++        if SM80:
++            k0 = e4m3_bits_to_f32(
++                tl.load(
++                    kv_u8_ptr + row_offs[None, :] + offs_g[:, None],
++                    mask=mask_kv[None, :],
++                    other=0,
++                )
++            ).to(q0.dtype)
++        else:
++            k0 = tl.load(
++                kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
++                mask=mask_kv[None, :],
++                other=0.0,
++            ).to(q0.dtype)
++        if SM80:
++            k1 = e4m3_bits_to_f32(
++                tl.load(
++                    kv_u8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
++                    mask=mask_kv[None, :],
++                    other=0,
++                )
++            ).to(q0.dtype)
++        else:
++            k1 = tl.load(
++                kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
++                mask=mask_kv[None, :],
++                other=0.0,
++            ).to(q0.dtype)
+         qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
+             sm_scale_log2
+         )
+@@ -199,16 +222,34 @@ def _compute_fp8_tile(
+             qk, mask_h, mask_kv, e_max, e_sum
+         )
+ 
+-        v0 = tl.load(
+-            kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
+-            mask=mask_kv[:, None],
+-            other=0.0,
+-        ).to(q0.dtype)
+-        v1 = tl.load(
+-            kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
+-            mask=mask_kv[:, None],
+-            other=0.0,
+-        ).to(q0.dtype)
++        if SM80:
++            v0 = e4m3_bits_to_f32(
++                tl.load(
++                    kv_u8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
++                    mask=mask_kv[:, None],
++                    other=0,
++                )
++            ).to(q0.dtype)
++        else:
++            v0 = tl.load(
++                kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
++                mask=mask_kv[:, None],
++                other=0.0,
++            ).to(q0.dtype)
++        if SM80:
++            v1 = e4m3_bits_to_f32(
++                tl.load(
++                    kv_u8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
++                    mask=mask_kv[:, None],
++                    other=0,
++                )
++            ).to(q0.dtype)
++        else:
++            v1 = tl.load(
++                kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
++                mask=mask_kv[:, None],
++                other=0.0,
++            ).to(q0.dtype)
+         acc0 = acc0 * re_scale[:, None] + tl.dot((p * sv0[None, :]).to(q0.dtype), v0)
+         acc1 = acc1 * re_scale[:, None] + tl.dot((p * sv1[None, :]).to(q0.dtype), v1)
+ 
+@@ -419,6 +460,7 @@ def _sparse_mqa_fp8_final_kernel(
+     BLOCK_H: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     GROUP_SIZE: tl.constexpr,
++    SM80: tl.constexpr,
+     HAS_TOPK_LENGTH: tl.constexpr,
+     LOGE2_VAL: tl.constexpr,
+ ) -> None:
+@@ -450,6 +492,7 @@ def _sparse_mqa_fp8_final_kernel(
+         BLOCK_H=BLOCK_H,
+         BLOCK_N=BLOCK_N,
+         GROUP_SIZE=GROUP_SIZE,
++        SM80=SM80,
+     )
+ 
+     has_valid = e_sum > 0.0
+@@ -513,6 +556,7 @@ def _sparse_mqa_fp8_split_kernel(
+     BLOCK_H: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     GROUP_SIZE: tl.constexpr,
++    SM80: tl.constexpr,
+     HAS_TOPK_LENGTH: tl.constexpr,
+     LOGE2_VAL: tl.constexpr,
+ ) -> None:
+@@ -550,6 +594,7 @@ def _sparse_mqa_fp8_split_kernel(
+         BLOCK_H=BLOCK_H,
+         BLOCK_N=BLOCK_N,
+         GROUP_SIZE=GROUP_SIZE,
++        SM80=SM80,
+     )
+ 
+     has_valid = e_sum > 0.0
+@@ -685,6 +730,7 @@ def _gather_mqa_fp8_rows_kernel(
+     out_ptr: tl.tensor,
+     out_row_stride: tl.tensor,
+     GROUP_SIZE: tl.constexpr,
++    SM80: tl.constexpr,
+ ) -> None:
+     row = tl.program_id(0).to(tl.int64)
+     if row >= num_rows:
+@@ -701,17 +747,37 @@ def _gather_mqa_fp8_rows_kernel(
+             mask=valid,
+             other=0.0,
+         )
+-        vals = tl.load(
+-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
+-            mask=valid,
+-            other=0.0,
+-        ).to(tl.float32)
++        if SM80:
++            vals = e4m3_bits_to_f32(
++                tl.load(
++                    kv_u8_ptr + src_off + g * GROUP_SIZE + cols,
++                    mask=valid,
++                    other=0,
++                )
++            )
++        else:
++            vals = tl.load(
++                kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
++                mask=valid,
++                other=0.0,
++            ).to(tl.float32)
+         tl.store(
+             dst_base + g * GROUP_SIZE + cols,
+             (vals * scale).to(tl.bfloat16),
+         )
+ 
+ 
++def _kv_fp8_arg(kv: torch.Tensor) -> torch.Tensor:
++    """The FP8-typed view of an `fp8_ds_mla` cache, or the raw bytes on SM 8.0.
++
++    Triton below SM 8.9 refuses a `*fp8e4nv` pointer parameter outright, before
++    it looks at whether the kernel reads through it, so the SM80 path has to be
++    handed the uint8 view in its place; it reads the bytes through `kv_u8_ptr`
++    and converts them arithmetically.
++    """
++    return kv if sm80_fp8_fallback() else kv.view(torch.float8_e4m3fn)
++
++
+ @functools.lru_cache(maxsize=256)
+ def _choose_num_kv_splits(
+     num_tokens: int, num_head_groups: int, index_topk: int, sm_count: int
+@@ -828,7 +894,7 @@ def _run_sparse_mqa(
+         if is_fp8:
+             _sparse_mqa_fp8_final_kernel[grid](
+                 q,
+-                kv.view(torch.float8_e4m3fn),
++                _kv_fp8_arg(kv),
+                 kv,
+                 indices,
+                 topk_len_arg,
+@@ -850,6 +916,7 @@ def _run_sparse_mqa(
+                 BLOCK_H=block_h,
+                 BLOCK_N=_BLOCK_N,
+                 GROUP_SIZE=_GROUP_SIZE,
++                SM80=sm80_fp8_fallback(),
+                 HAS_TOPK_LENGTH=has_topk_length,
+                 LOGE2_VAL=LOGE2,
+                 num_warps=num_warps,
+@@ -895,7 +962,7 @@ def _run_sparse_mqa(
+     if is_fp8:
+         _sparse_mqa_fp8_split_kernel[split_grid](
+             q,
+-            kv.view(torch.float8_e4m3fn),
++            _kv_fp8_arg(kv),
+             kv,
+             indices,
+             topk_len_arg,
+@@ -920,6 +987,7 @@ def _run_sparse_mqa(
+             BLOCK_H=block_h,
+             BLOCK_N=_BLOCK_N,
+             GROUP_SIZE=_GROUP_SIZE,
++            SM80=sm80_fp8_fallback(),
+             HAS_TOPK_LENGTH=has_topk_length,
+             LOGE2_VAL=LOGE2,
+             num_warps=num_warps,
+@@ -1068,7 +1136,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
+     if num_rows == 0:
+         return out
+     _gather_mqa_fp8_rows_kernel[(num_rows,)](
+-        kv.view(torch.float8_e4m3fn),
++        _kv_fp8_arg(kv),
+         kv,
+         kv.stride(0),
+         kv.shape[0],
+@@ -1077,6 +1145,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
+         out,
+         out.stride(0),
+         GROUP_SIZE=_GROUP_SIZE,
++        SM80=sm80_fp8_fallback(),
+         num_warps=2,
+     )
+     return out
+diff --git a/vllm/models/mistral/mistral5/quant_config.py b/vllm/models/mistral/mistral5/quant_config.py
+index d5a27a0baa..464025bbe3 100644
+--- a/vllm/models/mistral/mistral5/quant_config.py
++++ b/vllm/models/mistral/mistral5/quant_config.py
+@@ -23,9 +23,17 @@ class Mistral5QuantConfig(QuantizationConfig):
+     Linears that checkpoints never quantize are built without a quant config.
+     """
+ 
+-    def __init__(self, mxfp8_linears: bool) -> None:
++    def __init__(self, mxfp8_linears: bool, linears_ct: dict | None = None) -> None:
+         super().__init__()
+         self.mxfp8_linears = mxfp8_linears
++        # INT8/INT4 linears (compressed-tensors schemes); routed experts stay MXFP4
++        self.linears_ct = None
++        if linears_ct:
++            from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
++                CompressedTensorsConfig,
++            )
++
++            self.linears_ct = CompressedTensorsConfig.from_config(linears_ct)
+ 
+     @classmethod
+     def get_name(cls) -> QuantizationMethods:
+@@ -37,7 +45,8 @@ class Mistral5QuantConfig(QuantizationConfig):
+ 
+     @classmethod
+     def get_min_capability(cls) -> int:
+-        return 90
++        # SM80 patch: MXFP4 experts run on Marlin; the other linears stay BF16 below SM90.
++        return 80
+ 
+     @staticmethod
+     def get_config_filenames() -> list[str]:
+@@ -45,7 +54,13 @@ class Mistral5QuantConfig(QuantizationConfig):
+ 
+     @classmethod
+     def from_config(cls, config: dict[str, Any]) -> "Mistral5QuantConfig":
+-        return cls(config["mxfp8_linears"])
++        from vllm.platforms import current_platform
++
++        # SM80 patch: MXFP8 linears need SM90+; below that the BF16 weights load as is.
++        return cls(
++            config["mxfp8_linears"] and current_platform.has_device_capability(90),
++            config.get("linears_ct"),
++        )
+ 
+     def get_quant_method(
+         self, layer: torch.nn.Module, prefix: str
+@@ -53,6 +68,9 @@ class Mistral5QuantConfig(QuantizationConfig):
+         if isinstance(layer, RoutedExperts):
+             return Mxfp4MoEMethod(layer.moe_config)
+         if isinstance(layer, LinearBase):
++            if self.linears_ct is not None:
++                self.linears_ct.packed_modules_mapping = self.packed_modules_mapping
++                return self.linears_ct.get_quant_method(layer, prefix) or UnquantizedLinearMethod()
+             if self.mxfp8_linears:
+                 return build_linear_method(self, "MXFP8", prefix)
+             return UnquantizedLinearMethod()
+diff --git a/vllm/transformers_utils/configs/mistral.py b/vllm/transformers_utils/configs/mistral.py
+index 1f38b544b0..2b6763cfc6 100644
+--- a/vllm/transformers_utils/configs/mistral.py
++++ b/vllm/transformers_utils/configs/mistral.py
+@@ -434,6 +434,7 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
+         config["quantization_config"] = {
+             "quant_method": "mistral5",
+             "mxfp8_linears": bool(quantization),
++            "linears_ct": config.pop("linears_ct", None),
+         }
+     elif quantization:
+         raise ValueError(
+@@ -548,6 +549,12 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
+             dsa.get("fp8_indexer_q_amax_floor") or 0.0
+         )
+         config["indexer_ssmax_scaling"] = bool(dsa.get("ssmax_scaling", False))
++        # SM80 patch: no E4M3 below SM89 (Triton has no fp8e4nv there): BF16 indexer and KV cache.
++        import torch as _torch
++
++        if _torch.cuda.is_available() and _torch.cuda.get_device_capability() < (8, 9):
++            config["dsa_fp8_indexer"] = False
++            config["dsa_fp8_kv_cache"] = False
+         config["index_kv_dtype"] = "fp8" if config["dsa_fp8_indexer"] else "bf16"
+         sharing_str = dsa.get("sharing")
+         if sharing_str is not None:
+@@ -840,6 +847,14 @@ def get_mistral5_mtp_config(text_config: Any) -> Any:
+                 "Invalid mtp.dsa draft config: mtp.dsa.sharing is not supported"
+             )
+         fp8_indexer = bool(dsa.get("fp8_indexer", True))
++        # SM80 patch: Triton has no fp8e4nv below SM 8.9, so the draft head's
++        # indexer stays BF16 like the main model's. The target config's value is
++        # deleted just above and rebuilt from the checkpoint here, so forcing it
++        # on the target config alone never reaches the drafter.
++        import torch as _torch
++
++        if _torch.cuda.is_available() and _torch.cuda.get_device_capability() < (8, 9):
++            fp8_indexer = False
+         updates.update(
+             {
+                 "index_topk": int(dsa["topk"]),
+@@ -864,6 +879,8 @@ def get_mistral5_mtp_config(text_config: Any) -> Any:
+             updates["dsa_fp8_kv_cache_scale_floor"] = float(
+                 dsa["fp8_kv_cache_scale_floor"] or 0.0
+             )
++        if not fp8_indexer:  # SM80 patch: keep the drafter's KV cache in step
++            updates["dsa_fp8_kv_cache"] = False
+     else:
+         for dsa_kv_field in ("dsa_fp8_kv_cache", "dsa_fp8_kv_cache_scale_floor"):
+             if hasattr(config, dsa_kv_field):
+diff --git a/vllm/utils/deep_gemm.py b/vllm/utils/deep_gemm.py
+index 2e453f8a39..5bfb502d3a 100644
+--- a/vllm/utils/deep_gemm.py
++++ b/vllm/utils/deep_gemm.py
+@@ -775,6 +775,10 @@ def fp8_fp4_mqa_logits(
+         zero, and the tail is not cleaned.
+ 
+     """
++    from vllm.utils import sm80_indexer
++
++    if sm80_indexer.sm80_fallback():  # SM80 patch
++        return sm80_indexer.mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype)
+     _lazy_init()
+     if _fp8_fp4_mqa_logits_impl is None:
+         return _missing()
+@@ -832,10 +836,15 @@ def get_paged_mqa_logits_metadata(
+         to schedule work across SMs.
+ 
+     """
++    next_n = context_lens.shape[1] if context_lens.dim() == 2 else 1
++    from vllm.utils import sm80_indexer
++
++    if sm80_indexer.sm80_fallback():  # SM80 patch
++        return sm80_indexer.paged_metadata(context_lens, block_size,
++                                           _paged_mqa_logits_schedule_slots(num_sms, next_n), indices)
+     _lazy_init()
+     if _get_paged_mqa_logits_metadata_impl is None:
+         return _missing()
+-    next_n = context_lens.shape[1] if context_lens.dim() == 2 else 1
+     num_slots = _paged_mqa_logits_schedule_slots(num_sms, next_n)
+     kwargs = {} if indices is None else {"indices": indices}
+     return _get_paged_mqa_logits_metadata_impl(
+@@ -886,6 +895,11 @@ def fp8_fp4_paged_mqa_logits(
+         row's context length are not cleaned.
+ 
+     """
++    from vllm.utils import sm80_indexer
++
++    if sm80_indexer.sm80_fallback():  # SM80 patch
++        return sm80_indexer.paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
++                                             schedule_metadata, max_model_len, logits_dtype, indices)
+     _lazy_init()
+     if _fp8_fp4_paged_mqa_logits_impl is None:
+         return _missing()
+diff --git a/vllm/utils/sm80_indexer.py b/vllm/utils/sm80_indexer.py
+new file mode 100644
+index 0000000000..f1b789ea7b
+--- /dev/null
++++ b/vllm/utils/sm80_indexer.py
+@@ -0,0 +1,81 @@
++# SM80 patch: PyTorch versions of DeepGEMM's MQA-logits kernels for the sparse-attention
++# indexer (DeepGEMM needs SM90+).  logits[i, j] = sum_h w[i, h] * relu(q[i, h] . k[j]).
++import torch
++
++
++def sm80_fallback() -> bool:
++    return torch.cuda.is_available() and torch.cuda.get_device_capability() < (9, 0)
++
++
++def _deq_rows(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tensor:
++    k = values.float()
++    if scales is not None and scales.dtype == torch.float32:
++        k = k * scales.reshape(-1, 1)
++    return k
++
++
++def mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype=torch.float32):
++    qv, _ = q
++    k = _deq_rows(*kv)
++    qf, w = qv.float(), weights.float()
++    M, H, _ = qf.shape
++    N = k.shape[0]
++    out = torch.zeros((M, max_seqlen_k), dtype=logits_dtype, device=qf.device)
++    if M == 0 or N == 0 or max_seqlen_k == 0:
++        return out
++    # ai0: 2**26 floats (256 MiB) per score chunk, not 2**28: the transient is outside vLLM's memory
++    # profile, and at 150k context 1 GiB chunks OOM a card run at gpu_memory_utilization 0.95.
++    step = max(1, int(2**26 // max(1, H * N)))
++    cols = torch.arange(max_seqlen_k, device=qf.device)
++    for r0 in range(0, M, step):
++        r1 = min(M, r0 + step)
++        s = torch.relu(torch.einsum("mhd,nd->mhn", qf[r0:r1], k))
++        lg = torch.einsum("mhn,mh->mn", s, w[r0:r1])
++        idx = (cu_seqlen_ks[r0:r1].long()[:, None] + cols[None]).clamp(max=N - 1)
++        out[r0:r1] = lg.gather(1, idx).to(logits_dtype)
++    return out
++
++
++def _gather_k(kv_cache: torch.Tensor, blocks: torch.Tensor, head_dim: int) -> torch.Tensor:
++    """Gather cache blocks [B, nb] -> float K [B, nb*block_size, head_dim]."""
++    c = kv_cache.reshape(kv_cache.shape[0], kv_cache.shape[1], -1)
++    g = c[blocks.clamp(0, c.shape[0] - 1)]  # [B, nb, bs, row]
++    if c.dtype == torch.uint8:  # head_dim FP8 bytes then one fp32 scale per row
++        vals = g[..., :head_dim].contiguous().view(torch.float8_e4m3fn).float()
++        sc = g[..., head_dim:head_dim + 4].contiguous().view(torch.float32)
++        k = vals * sc
++    else:
++        k = g[..., :head_dim].float()
++    return k.reshape(blocks.shape[0], -1, head_dim)
++
++
++def paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_model_len,
++                     logits_dtype=torch.float32, indices=None):
++    qv, _ = q
++    if qv.dim() == 3:  # varlen rows [R, H, D]
++        qv = qv[:, None]
++    B, nn, H, D = qv.shape
++    bs = kv_cache.shape[1]
++    w = weights.float().view(B, nn, H)
++    out = torch.zeros((B * nn, max_model_len), dtype=logits_dtype, device=qv.device)
++    if B == 0:
++        return out
++    L = min(max_model_len, int(context_lens.max()))
++    if L <= 0:
++        return out
++    nblk = min(block_tables.shape[1], (L + bs - 1) // bs)
++    bt = block_tables[:, :nblk].long()
++    qf = qv.float()
++    for c0 in range(0, nblk, 64):
++        c1 = min(nblk, c0 + 64)
++        kb = _gather_k(kv_cache, bt[:, c0:c1], D)
++        s = torch.relu(torch.einsum("bnhd,bld->bnhl", qf, kb))
++        lg = torch.einsum("bnhl,bnh->bnl", s, w).reshape(B * nn, -1)
++        p0 = c0 * bs
++        p1 = min(max_model_len, p0 + lg.shape[1])
++        out[:, p0:p1] = lg[:, : p1 - p0].to(logits_dtype)
++    return out
++
++
++def paged_metadata(context_lens, block_size, num_slots, indices=None):
++    return torch.zeros((num_slots + 1, 2), dtype=torch.int32, device=context_lens.device)
+-- 
+2.43.0
+

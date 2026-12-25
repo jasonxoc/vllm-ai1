@@ -1,0 +1,822 @@
+From f7904eb3f654b31e8321d8911ddada9654e4e40c Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 07/20] INT8/FP8 per-token-head KV cache on the QSA path
+
+Accept int8_per_token_head/fp8_per_token_head: fp32 scale caches kept
+outside the KV page, store through the core quantizing kernel, QUANT
+branch in the split-K kernel. The fused prepare and the fp8 decode
+kernel are bypassed for these caches. Scale caches follow copy-on-write
+block copies (K1).
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/models/qwen4_exp/nvidia/ops/qsa.py | 166 +++++++++++++++----
+ vllm/models/qwen4_exp/nvidia/qsa.py     | 160 ++++++++++++++++---
+ vllm/v1/worker/gpu/model_runner.py      |   1 +
+ vllm/v1/worker/utils.py                 | 203 +++++++++++++++++++++++-
+ 4 files changed, 465 insertions(+), 65 deletions(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 0b36bd08a6..5c971ce12c 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -103,6 +103,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+     softmax_scale,
+     output_scale,
+     output_gate_ptr,
++    k_scale_ptr,
++    v_scale_ptr,
+     stride_q_row,
+     stride_q_head,
+     stride_k_block,
+@@ -111,6 +113,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+     stride_v_block,
+     stride_v_token,
+     stride_v_head,
++    stride_s_block,
++    stride_s_token,
++    stride_s_head,
+     stride_indices_row,
+     stride_counts,
+     stride_table_req,
+@@ -134,6 +139,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
++    QUANT: tl.constexpr,
+     launch_pdl: tl.constexpr = False,
+ ) -> None:
+     row = tl.program_id(0)
+@@ -214,35 +220,67 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+         # physical_page * block stride can overflow int32 for large caches.
+         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+-        keys = tl.load(
+-            k_cache_ptr
+-            + safe_page[None, :] * stride_k_block
+-            + page_offset[None, :] * stride_k_token
+-            + kv_head * stride_k_head
+-            + dim_offsets[:, None],
+-            mask=valid[None, :],
+-            other=0.0,
+-        )
+-        # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
+-        # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
+-        # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
+-        # Below sm_89, dequant K to fp16 to match the upcast Q.
+-        if keys.dtype != query.dtype:
+-            keys = _maybe_dequant(keys)
+-        values = tl.load(
+-            v_cache_ptr
+-            + safe_page[:, None] * stride_v_block
+-            + page_offset[:, None] * stride_v_token
+-            + kv_head * stride_v_head
+-            + dim_offsets[None, :],
+-            mask=valid[:, None],
+-            other=0.0,
+-        )
+-        # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
+-        # softmax) so fp16 has the range, its wider mantissa is more
+-        # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
+-        values = _maybe_dequant(values)
++        if QUANT:
++            # PATCH #16 (kv_int8_qsa): per-(token, head) int8/fp8 cache. Exact
++            # int8/fp8 -> BF16 widening (native on sm80), K scale applied to the
++            # scores and V scale to the probabilities (both per selected token).
++            keys = tl.load(
++                k_cache_ptr
++                + safe_page[None, :] * stride_k_block
++                + page_offset[None, :] * stride_k_token
++                + kv_head * stride_k_head
++                + dim_offsets[:, None],
++                mask=valid[None, :],
++                other=0,
++            ).to(query.dtype)
++            values = tl.load(
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0,
++            ).to(query.dtype)
++            scale_offsets = (
++                safe_page * stride_s_block
++                + page_offset * stride_s_token
++                + kv_head * stride_s_head
++            )
++            key_scale = tl.load(k_scale_ptr + scale_offsets, mask=valid, other=0.0)
++            value_scale = tl.load(v_scale_ptr + scale_offsets, mask=valid, other=0.0)
++        else:
++            keys = tl.load(
++                k_cache_ptr
++                + safe_page[None, :] * stride_k_block
++                + page_offset[None, :] * stride_k_token
++                + kv_head * stride_k_head
++                + dim_offsets[:, None],
++                mask=valid[None, :],
++                other=0.0,
++            )
++            # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
++            # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
++            # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
++            # Below sm_89, dequant K to fp16 to match the upcast Q.
++            if keys.dtype != query.dtype:
++                keys = _maybe_dequant(keys)
++            values = tl.load(
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0.0,
++            )
++            # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
++            # softmax) so fp16 has the range, its wider mantissa is more
++            # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
++            values = _maybe_dequant(values)
+         scores = tl.dot(query, keys)
++        if QUANT:
++            scores *= key_scale[None, :]
+         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
+         # caches the K dequant scale is already folded into softmax_scale on the
+         # host.
+@@ -253,8 +291,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+         probabilities = tl.where(
+             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+         )
++        if QUANT:
++            weighted = (probabilities * value_scale[None, :]).to(values.dtype)
++        else:
++            weighted = probabilities.to(values.dtype)
+         accumulator = tl.dot(
+-            probabilities.to(values.dtype),
++            weighted,
+             values,
+             acc=accumulator * alpha[:, None],
+         )
+@@ -799,8 +841,23 @@ def qsa_sparse_paged_attention(
+     head_dim = q.shape[2]
+     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
+     assert k_cache.dtype == v_cache.dtype
++    # PATCH #16 (kv_int8_qsa): k_scale/v_scale are the per-(token, head) float32
++    # scale caches for the int8/fp8-per-token-head mode, or host floats/None for
++    # the legacy per-tensor path.
++    quant = isinstance(k_scale, torch.Tensor)
+     is_fp8 = k_cache.dtype != torch.bfloat16
+-    if is_fp8:
++    if quant:
++        is_fp8 = k_cache.dtype == torch.float8_e4m3fn
++        assert isinstance(v_scale, torch.Tensor)
++        assert k_cache.dtype in (torch.int8, torch.float8_e4m3fn)
++        assert (
++            k_scale.shape == v_scale.shape == k_cache.shape[:3]
++            and k_scale.dtype == torch.float32
++        )
++        # The per-token K scale is applied in-kernel; keep unit host scales.
++        softmax_scale = head_dim**-0.5
++        output_scale = 1.0
++    elif is_fp8:
+         assert k_scale is not None and v_scale is not None
+         # Host pre-multiply: fold the K dequant scale into the attention scale
+         # and pass V's dequant scale as the kernel's output scale.
+@@ -841,8 +898,10 @@ def qsa_sparse_paged_attention(
+     if not q.shape[0]:
+         return out
+ 
+-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
+-        q.shape[0] * k_cache.shape[2], k_cache.dtype
++    if (
++        not quant
++        and valid_counts is None
++        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
+     ):
+         assert positions is not None
+         return qsa_fp8.qsa_sparse_paged_decode(
+@@ -874,6 +933,8 @@ def qsa_sparse_paged_attention(
+         positions=positions,
+         compress_ratio=compress_ratio,
+         valid_counts=valid_counts,
++        k_scale=k_scale if quant else None,
++        v_scale=v_scale if quant else None,
+     )
+ 
+ 
+@@ -893,9 +954,15 @@ def _qsa_sparse_paged_splitk(
+     positions: torch.Tensor | None,
+     compress_ratio: int,
+     valid_counts: torch.Tensor | None,
++    k_scale: torch.Tensor | None = None,
++    v_scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """The split-K kernel (and merge) at _select_config's config."""
+-    is_fp8 = k_cache.dtype != torch.bfloat16
++    """The split-K kernel (and merge) at _select_config's config.
++
++    k_scale/v_scale are per-(token, head) scale caches (PATCH #16), or None.
++    """
++    quant = k_scale is not None
++    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.int8)
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
+     physical_indices = valid_counts is not None
+@@ -945,6 +1012,8 @@ def _qsa_sparse_paged_splitk(
+         softmax_scale,
+         output_scale,
+         output_gate_view,
++        k_scale if quant else out,
++        v_scale if quant else out,
+         q.stride(0),
+         q.stride(1),
+         k_cache.stride(0),
+@@ -953,6 +1022,9 @@ def _qsa_sparse_paged_splitk(
+         v_cache.stride(0),
+         v_cache.stride(1),
+         v_cache.stride(2),
++        k_scale.stride(0) if quant else 0,
++        k_scale.stride(1) if quant else 0,
++        k_scale.stride(2) if quant else 0,
+         indices.stride(0),
+         positions_or_counts.stride(0),
+         block_table.stride(0),
+@@ -978,6 +1050,7 @@ def _qsa_sparse_paged_splitk(
+         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
+         if physical_indices
+         else 0,
++        QUANT=quant,
+         num_warps=partial_warps,
+         num_stages=2,
+         launch_pdl=use_pdl,
+@@ -1028,8 +1101,16 @@ def warmup_qsa_sparse_paged_attention(
+         else torch.uint8
+     )
+     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
++    # A per-token-head int8 cache is stored as int8 (PATCH #16).
++    quant = kv_cache.dtype == torch.int8
++    if quant:
++        cache_dtype = torch.int8
+     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
+-    if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
++    if (
++        not quant
++        and not physical_indices
++        and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype)
++    ):
+         return qsa_fp8.warmup_qsa_fp8_decode(
+             kv_cache,
+             block_table,
+@@ -1068,6 +1149,15 @@ def warmup_qsa_sparse_paged_attention(
+         shape=tuple(value_cache.shape),
+         strides=tuple(value_cache.stride()),
+     )
++    # PATCH #16: per-(token, head) float32 scale cache for the quantized mode.
++    scale_num_blocks = key_cache.shape[0]
++    scale_block = key_cache.shape[1]
++    scale_heads = key_cache.shape[2]
++    scale_ptr = TritonWarmupTensor(
++        torch.float32,
++        shape=(scale_num_blocks, scale_block, scale_heads),
++        strides=(scale_block * scale_heads, scale_heads, 1),
++    )
+     if physical_indices:
+         indices_width = selection_width
+         indices_ptr = TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width))
+@@ -1122,6 +1212,8 @@ def warmup_qsa_sparse_paged_attention(
+             1.0,
+             1.0,
+             output_gate_ptr,
++            scale_ptr,
++            scale_ptr,
+             row_stride,
+             head_stride,
+             key_cache.stride(0),
+@@ -1130,6 +1222,9 @@ def warmup_qsa_sparse_paged_attention(
+             value_cache.stride(0),
+             value_cache.stride(1),
+             value_cache.stride(2),
++            scale_block * scale_heads,
++            scale_heads,
++            1,
+             indices_width,
+             counts_stride,
+             block_table.stride(0),
+@@ -1155,6 +1250,7 @@ def warmup_qsa_sparse_paged_attention(
+             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
+             if physical_indices
+             else 0,
++            QUANT=quant,
+             num_warps=warps,
+             num_stages=2,
+             launch_pdl=use_pdl,
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index d4a17fd84d..36124e2f8d 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -60,6 +60,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     KVCacheLayerConfig,
++    KVQuantMode,
+     SparseCacheRole,
+     get_kv_quant_mode,
+ )
+@@ -212,7 +213,13 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+             vllm_config.parallel_config
+         )
+         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
+-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
++        # Per-token-head int8/fp8 caches (patch 0007) keep their scales outside
++        # the page, which FlashInfer cannot read.
++        self.use_flashinfer = (
++            not self.is_nvfp4
++            and kv_cache_spec.kv_quant_mode
++            not in (KVQuantMode.INT8_PER_TOKEN_HEAD, KVQuantMode.FP8_PER_TOKEN_HEAD)
++        ) and is_flashinfer_qsa_supported(
+             kv_cache_spec.dtype,
+             self.block_size,
+             block_topk,
+@@ -379,6 +386,8 @@ class Qwen4ExpQSABackend(AttentionBackend):
+         "fp8",
+         "fp8_e4m3",
+         "nvfp4",
++        "int8_per_token_head",
++        "fp8_per_token_head",
+     ]
+ 
+     # The owner writes K/V before calling the sparse attention implementation.
+@@ -435,9 +444,18 @@ class Qwen4ExpQSAImpl(
+             raise NotImplementedError(
+                 "Qwen4Exp QSA does not support decode context parallelism"
+             )
+-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
++        if kv_cache_dtype not in (
++            "auto",
++            "bfloat16",
++            "fp8",
++            "fp8_e4m3",
++            "nvfp4",
++            "int8_per_token_head",
++            "fp8_per_token_head",
++        ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
++                "Qwen4Exp QSA requires a BF16, FP8-e4m3, NVFP4 or per-token-head "
++                "int8/fp8 main KV cache"
+             )
+         self.num_heads = num_heads
+         self.head_size = head_size
+@@ -456,12 +474,64 @@ class Qwen4ExpQSAImpl(
+         )
+         self.index_group = index_group
+ 
++        # PATCH #16 (kv_int8_qsa): per-(token, head) quantized cache.
++        self._pth = self.kv_cache_dtype in (
++            "int8_per_token_head",
++            "fp8_per_token_head",
++        )
++        self._pth_key = None
++        self._k_scale_cache = None
++        self._v_scale_cache = None
++
+     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
+         return rows.unflatten(
+             -1, (self.num_kv_heads, 2 * self.cache_head_size)
+         ).transpose(1, 2)
+ 
++    def _pth_caches(self, kv_cache: torch.Tensor):
++        """Quantized K/V views [blocks, block_size, heads, head_size] plus their
++        per-(token, head) float32 scale caches [blocks, block_size, heads].
++
++        The scales live in separate tensors (8 bits per token per layer), so the
++        KV page stays exactly the quantized data and the hybrid block-size math
++        is unchanged (the core also nulls layer.impl._k_scale_cache on teardown).
++        """
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
++        if self.kv_cache_dtype == "fp8_per_token_head":
++            key_cache = key_cache.view(torch.float8_e4m3fn)
++            value_cache = value_cache.view(torch.float8_e4m3fn)
++        ident = (kv_cache.data_ptr(), tuple(kv_cache.shape))
++        # Asgard patch K1: also re-create the scales after clear_layer_kv_caches() nulled
++        # them (it keeps _pth_key, so a same-shape rebind would hand the kernel None).
++        if (
++            self._pth_key != ident
++            or self._k_scale_cache is None
++            or self._v_scale_cache is None
++        ):
++            num_blocks, num_heads, block_size = (
++                kv_cache.shape[0],
++                kv_cache.shape[1],
++                kv_cache.shape[2],
++            )
++            self._k_scale_cache = torch.ones(
++                num_blocks,
++                block_size,
++                num_heads,
++                dtype=torch.float32,
++                device=kv_cache.device,
++            )
++            self._v_scale_cache = torch.ones_like(self._k_scale_cache)
++            self._pth_key = ident
++            # Asgard patch K1: the scale rows are indexed by physical KV block id like the
++            # quantized page, so the worker's copy-on-write block copies (partial prefix
++            # hits with --prefix-match-unit) must copy them too. The attributes are read at
++            # copy time; BF16 KV never gets here, so it registers nothing.
++            from vllm.v1.worker.utils import register_kv_block_aux_tensors
++
++            register_kv_block_aux_tensors(self, "_k_scale_cache", "_v_scale_cache")
++        return key_cache, value_cache, self._k_scale_cache, self._v_scale_cache
++
+     def do_kv_cache_update(
+         self,
+         layer: torch.nn.Module,
+@@ -471,6 +541,25 @@ class Qwen4ExpQSAImpl(
+         slot_mapping: torch.Tensor,
+     ) -> None:
+         """Scatter K/V using the same layout and scales as the fused writer."""
++        if self._pth:
++            # PATCH #16 (kv_int8_qsa): store per-(token, head) quantized K/V and
++            # its scales through the core kernel; the QSA kernel reads them back.
++            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
++                triton_reshape_and_cache_flash_per_token_head_quant,
++            )
++
++            key_cache, value_cache, k_scale, v_scale = self._pth_caches(kv_cache)
++            triton_reshape_and_cache_flash_per_token_head_quant(
++                key,
++                value,
++                key_cache,
++                value_cache,
++                k_scale,
++                v_scale,
++                slot_mapping,
++                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
++            )
++            return
+         cache_head_size = self.cache_head_size
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+         if self.is_nvfp4:
+@@ -693,26 +782,34 @@ class Qwen4ExpQSAImpl(
+                 valid_counts=valid_counts,
+             )
+             return
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+         k_scale = v_scale = None
+-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+-            # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
+-            # bytes (same itemsize, so shape and strides are preserved). Below
+-            # sm_89 the kernel byte-decodes the raw uint8 storage instead.
+-            if current_platform.has_device_capability(89):
+-                key_cache = key_cache.view(torch.float8_e4m3fn)
+-                value_cache = value_cache.view(torch.float8_e4m3fn)
+-            # Host-side per-tensor dequant scales (Python floats), as used by
+-            # other host-scale backends; folded into the kernel's scales.
+-            k_scale = layer._k_scale_float
+-            v_scale = layer._v_scale_float
+-        if query.dtype != layer.q_dtype or key_cache.dtype not in (
+-            torch.bfloat16,
+-            torch.float8_e4m3fn,
+-            torch.uint8,
++        if self._pth:
++            key_cache, value_cache, k_scale, v_scale = self._pth_caches(kv_cache)
++        else:
++            key_cache, value_cache = kv_cache.transpose(1, 2).split(
++                self.head_size, dim=-1
++            )
++            if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
++                # The cache is allocated as uint8; on sm_89+ reinterpret the
++                # e4m3 bytes (same itemsize, so shape and strides are
++                # preserved). Below sm_89 the kernel byte-decodes the raw uint8
++                # storage instead.
++                if current_platform.has_device_capability(89):
++                    key_cache = key_cache.view(torch.float8_e4m3fn)
++                    value_cache = value_cache.view(torch.float8_e4m3fn)
++                # Host-side per-tensor dequant scales (Python floats), as used
++                # by other host-scale backends; folded into the kernel's scales.
++                k_scale = layer._k_scale_float
++                v_scale = layer._v_scale_float
++        # Per-token-head caches (patch 0007) take BF16 Q; the others Q in layer.q_dtype.
++        if query.dtype != (torch.bfloat16 if self._pth else layer.q_dtype) or (
++            not self._pth
++            and key_cache.dtype
++            not in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8)
+         ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
++                "Qwen4Exp QSA requires BF16 Q and K/V, FP8-e4m3 Q and K/V, or BF16 Q "
++                "and per-token-head int8/fp8 K/V"
+             )
+ 
+         from .ops.qsa import qsa_sparse_paged_attention
+@@ -764,9 +861,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             "fp8",
+             "fp8_e4m3",
+             "nvfp4",
++            "int8_per_token_head",
++            "fp8_per_token_head",
+         ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
++                "Qwen4Exp QSA requires a BF16, FP8-e4m3, NVFP4 or per-token-head "
++                "int8/fp8 main KV cache"
+             )
+         if getattr(quant_config, "kv_cache_scheme", None) is not None:
+             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
+@@ -860,13 +960,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
+             self.kv_cache_dtype, model_config
+         )
+-        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
+-        if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
++        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2);
++        # int8 storage is the per-token-head cache (patch 0007).
++        if self.kv_cache_torch_dtype not in (
++            torch.bfloat16,
++            torch.uint8,
++            torch.int8,
++        ) or (
+             self.kv_cache_torch_dtype == torch.uint8
+-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
++            and self.kv_cache_dtype
++            not in ("fp8", "fp8_e4m3", "nvfp4", "fp8_per_token_head")
+         ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
++                "Qwen4Exp QSA requires BF16, FP8-e4m3, NVFP4 (uint8) or int8 cache storage"
+             )
+         self.kv_sharing_target_layer_name = None
+         self.kv_cache = torch.tensor([])
+@@ -917,6 +1023,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.flashinfer_qsa_supported = (
+             index_group is None
+             and not self.impl.is_nvfp4
++            and not self.impl._pth
+             and is_flashinfer_qsa_supported(
+                 self.kv_cache_torch_dtype,
+                 self.indexer.compress_ratio,
+@@ -929,9 +1036,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
+         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
+         # them take the separate kernels. FP8 caches need Triton fp8 support.
++        # The fused writer cannot write per-token-head scales, so those caches
++        # use do_kv_cache_update.
+         self.use_fused_qsa_prepare = (
+             self.use_fused_qk_norm_rope_gate
+             and self.indexer.use_fused_pre_indexer
++            and self.kv_cache_dtype not in ("int8_per_token_head", "fp8_per_token_head")
+             and (
+                 self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+                 or current_platform.supports_fp8()
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 7ebe6f42d4..1e81b6c45e 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1476,6 +1476,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.kv_caches,
+                 self.kv_cache_config.num_blocks,
+                 scheduler_output.kv_cache_block_copies,
++                copy_aux_block_tensors=True,  # Asgard patch K1: + INT8 scale caches
+             )
+ 
+     def gather_batch_req_state(
+diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
+index 42da093ad6..190c437f3e 100644
+--- a/vllm/v1/worker/utils.py
++++ b/vllm/v1/worker/utils.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import math
++import os as _k1_os  # Asgard patch K1
++import weakref as _k1_weakref  # Asgard patch K1
+ from collections import defaultdict
+ from collections.abc import Callable, Iterable, Mapping, Sequence
+ from dataclasses import dataclass, field, replace
+@@ -1110,13 +1112,190 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
+     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
+ 
+ 
++# Asgard patch K1 (INT8 per-token-head KV + sub-block prefix hits): per-block side tensors that must
++# follow the copy-on-write block copies below. Some quantized-KV impls keep per-(token, head) scales
++# outside the KV page (QSA patch 16: `_k_scale_cache`/`_v_scale_cache`, dim 0 = kernel blocks); the CoW
++# copy only moves the pages in `kv_caches`, so the private copy of a partially hit block kept the
++# previous owner's scales. Owners register here (weakly); BF16 KV registers nothing, so the copy is
++# unchanged there.
++#   VLLM_K1_DISABLE=1    keep the registry but skip the side-tensor copy (reproduces the old bug)
++#   VLLM_K1_DEBUG=1      log every CoW step, count stale side rows before the copy and check that
++#                        every KV view's dst block equals its src block after it (syncs the GPU)
++#   VLLM_K1_LOG_EVERY=N  INFO line on the first and every N-th side-tensor copy (default 50)
++def _k1_env_flag(name: str) -> bool:
++    value = _k1_os.environ.get(name, "0").strip().lower()
++    return value not in ("", "0", "false", "no", "off")
++
++
++_K1_DISABLE = _k1_env_flag("VLLM_K1_DISABLE")
++_K1_DEBUG = _k1_env_flag("VLLM_K1_DEBUG")
++try:
++    _K1_LOG_EVERY = max(1, int(_k1_os.environ.get("VLLM_K1_LOG_EVERY", "50") or 50))
++except ValueError:
++    _K1_LOG_EVERY = 50
++# id(owner) -> (weak ref to owner, attribute names)
++_K1_AUX_OWNERS: dict[int, tuple[Any, tuple[str, ...]]] = {}
++_K1_STATS = {"steps": 0, "pairs": 0, "tensor_copies": 0, "stale_rows": 0, "kv_mismatch": 0}
++
++
++def register_kv_block_aux_tensors(owner: Any, *attr_names: str) -> None:
++    """Asgard patch K1: make CoW block copies also copy ``owner.<attr>`` tensors.
++
++    Each attribute is read at copy time (None or missing is skipped), so a
++    re-allocation needs no re-registration. Its dim 0 must count KV blocks
++    (scheduler blocks, or kernel blocks folded the same way as the KV views).
++    Registration is weak and idempotent.
++    """
++    key = id(owner)
++    attrs = tuple(attr_names)
++    entry = _K1_AUX_OWNERS.get(key)
++    if entry is not None and entry[0]() is owner and entry[1] == attrs:
++        return
++    try:
++        ref = _k1_weakref.ref(owner)
++    except TypeError:
++        ref = lambda owner=owner: owner  # noqa: E731
++    _K1_AUX_OWNERS[key] = (ref, attrs)
++    logger.info_once(
++        "Asgard patch K1: per-block KV side tensors %s of %s registered; CoW block "
++        "copies %s.",
++        attrs,
++        type(owner).__name__,
++        "will NOT copy them (VLLM_K1_DISABLE=1)" if _K1_DISABLE else "will copy them",
++    )
++
++
++def _k1_copy_aux_block_tensors(
++    num_blocks: int, indices_np: np.ndarray, indices: torch.Tensor | None
++) -> None:
++    """Asgard patch K1: copy registered side tensors with the KV copy's pairs."""
++    by_device: dict[torch.device, torch.Tensor] = {}
++    if indices is not None:
++        by_device[indices.device] = indices
++    copied: set[tuple[Any, ...]] = set()
++    num_tensors = stale = checked = 0
++    for key, (ref, attrs) in list(_K1_AUX_OWNERS.items()):
++        owner = ref()
++        if owner is None:
++            _K1_AUX_OWNERS.pop(key, None)
++            continue
++        for attr in attrs:
++            aux = getattr(owner, attr, None)
++            if not isinstance(aux, torch.Tensor) or aux.dim() == 0:
++                continue
++            per_block, remainder = divmod(aux.shape[0], num_blocks)
++            if per_block == 0 or remainder:
++                logger.warning_once(
++                    "Asgard patch K1: side tensor %s.%s has dim 0 = %d, not a "
++                    "multiple of %d KV blocks; it is not copied.",
++                    type(owner).__name__,
++                    attr,
++                    aux.shape[0],
++                    num_blocks,
++                )
++                continue
++            aux_key = (aux.device, aux.data_ptr(), tuple(aux.shape), tuple(aux.stride()))
++            if aux_key in copied:
++                continue
++            copied.add(aux_key)
++            idx = by_device.get(aux.device)
++            if idx is None:
++                idx = async_tensor_h2d(indices_np, device=aux.device)
++                by_device[aux.device] = idx
++            src, dst = idx.unbind(dim=1)
++            # Fold kernel blocks into dim 0 like the KV copy; unflatten is a view.
++            blocks = aux.unflatten(0, (num_blocks, per_block))
++            if _K1_DEBUG:
++                differs = (blocks[dst] != blocks[src]).flatten(1).any(dim=1)
++                stale += int(differs.sum().item())
++                checked += differs.numel()
++            if not _K1_DISABLE:
++                blocks[dst] = blocks[src]
++            num_tensors += 1
++    if not num_tensors:
++        return
++    stats = _K1_STATS
++    stats["steps"] += 1
++    stats["pairs"] += len(indices_np)
++    stats["tensor_copies"] += num_tensors
++    stats["stale_rows"] += stale
++    if _K1_DEBUG or stats["steps"] == 1 or stats["steps"] % _K1_LOG_EVERY == 0:
++        logger.info(
++            "Asgard patch K1: CoW step %d: %d block pair(s), %d side tensor(s) %s%s; "
++            "totals %d pairs, %d tensor copies",
++            stats["steps"],
++            len(indices_np),
++            num_tensors,
++            "NOT copied (VLLM_K1_DISABLE=1)" if _K1_DISABLE else "copied",
++            (
++                f"; stale dst rows before copy {stale}/{checked} "
++                f"(total {stats['stale_rows']}); pairs {indices_np[:8].tolist()}"
++                if _K1_DEBUG
++                else ""
++            ),
++            stats["pairs"],
++            stats["tensor_copies"],
++        )
++
++
++def _k1_verify_kv_copy(
++    kv_caches: Iterable[torch.Tensor], num_blocks: int, indices: torch.Tensor | None
++) -> None:
++    """Asgard patch K1 (VLLM_K1_DEBUG): after the CoW copy, every distinct KV view
++    must hold the same bytes in dst as in src (a mismatch means a partial copy,
++    cf. vllm#55112; chained pairs within one step would also show up here)."""
++    if indices is None:
++        return
++    src, dst = indices.unbind(dim=1)
++    seen: set[tuple[Any, ...]] = set()
++    bad = []
++    num_views = 0
++    for i, cache in enumerate(kv_caches):
++        if cache.device != indices.device or cache.dim() == 0:
++            continue
++        key = (cache.data_ptr(), tuple(cache.shape), tuple(cache.stride()), cache.dtype)
++        if key in seen:
++            continue
++        seen.add(key)
++        per_block, remainder = divmod(cache.shape[0], num_blocks)
++        if per_block == 0 or remainder:
++            continue
++        blocks = cache.unflatten(0, (num_blocks, per_block))
++        new, old = blocks[dst], blocks[src]
++        try:
++            same = torch.equal(new.view(torch.uint8), old.view(torch.uint8))
++        except RuntimeError:
++            same = torch.equal(new, old)
++        num_views += 1
++        if not same:
++            bad.append((i, tuple(cache.shape), tuple(cache.stride()), str(cache.dtype)))
++    _K1_STATS["kv_mismatch"] += len(bad)
++    if bad:
++        logger.warning(
++            "Asgard patch K1 debug: %d of %d distinct KV views differ between dst and "
++            "src after the CoW copy (partial copy, cf. vllm#55112): %s",
++            len(bad),
++            num_views,
++            bad[:6],
++        )
++    else:
++        logger.info(
++            "Asgard patch K1 debug: all %d distinct KV views match src after the CoW copy",
++            num_views,
++        )
++
++
+ def copy_kv_cache_blocks_inplace(
+     kv_caches: Iterable[torch.Tensor],
+     num_blocks: int,
+     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
++    *,
++    copy_aux_block_tensors: bool = False,  # Asgard patch K1: the model runners pass True
+ ) -> None:
+     if not kv_cache_block_copies:
+         return
++    if copy_aux_block_tensors and _K1_DEBUG:
++        kv_caches = list(kv_caches)
+ 
+     indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+     block_views: list[torch.Tensor] = []
+@@ -1186,11 +1365,25 @@ def copy_kv_cache_blocks_inplace(
+             WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
+             BLOCK=block,
+         )
+-        return
+-
+-    src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
+-    for blocks in block_views:
+-        blocks[dst] = blocks[src]
++        indices = None
++    else:
++        indices = async_tensor_h2d(indices_np, device=device)
++        src, dst = indices.unbind(dim=1)
++        for blocks in block_views:
++            blocks[dst] = blocks[src]
++    if copy_aux_block_tensors:  # Asgard patch K1
++        # Side tensors (per-token-head KV scales) follow the same block pairs.
++        # The CUDA path has no device copy of the pairs; K1 builds its own.
++        if _K1_AUX_OWNERS:
++            _k1_copy_aux_block_tensors(num_blocks, indices_np, indices)
++        if _K1_DEBUG:
++            _k1_verify_kv_copy(
++                kv_caches,
++                num_blocks,
++                indices
++                if indices is not None
++                else async_tensor_h2d(indices_np, device=device),
++            )
+ 
+ 
+ def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
+-- 
+2.43.0
+

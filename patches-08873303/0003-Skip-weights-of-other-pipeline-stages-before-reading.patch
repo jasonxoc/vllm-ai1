@@ -1,0 +1,261 @@
+From c13bc9808625c94fac9f474e8c7242af027a7777 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 03/20] Skip weights of other pipeline stages before reading
+ them
+
+Compute the local layer range from get_pp_indices (honours
+VLLM_PP_LAYER_PARTITION) and skip foreign layers (and mtp.* off the last
+stage) in the safetensors iterator, alongside the existing EP filter.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../model_loader/default_loader.py            | 70 +++++++++++++++++++
+ .../model_loader/ep_weight_filter.py          | 62 +++++++++++++++-
+ .../model_loader/weight_utils.py              |  7 +-
+ 3 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index 04d940386c..020817f4db 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -21,8 +21,10 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+ from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
+ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+ from vllm.model_executor.model_loader.ep_weight_filter import (
++    LocalLayerIds,
+     compute_eplb_local_expert_ids,
+     compute_local_expert_ids,
++    compute_local_layer_ids,
+ )
+ from vllm.model_executor.model_loader.weight_utils import (
+     download_safetensors_index_file_from_hf,
+@@ -98,6 +100,7 @@ class DefaultModelLoader(BaseModelLoader):
+         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
+         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
+         self._encoder_only_weights_mapper: WeightsMapper | None = None
++        self.local_layers: LocalLayerIds | None = None
+ 
+         extra_config = load_config.model_loader_extra_config
+         if not isinstance(extra_config, dict):
+@@ -383,6 +386,7 @@ class DefaultModelLoader(BaseModelLoader):
+                         self.load_config.use_tqdm_on_load,
+                         self.load_config.safetensors_load_strategy,
+                         local_expert_ids=self.local_expert_ids,
++                        local_layers=self.local_layers,
+                         safetensors_prefetch_num_threads=(
+                             self.load_config.safetensors_prefetch_num_threads
+                         ),
+@@ -465,6 +469,71 @@ class DefaultModelLoader(BaseModelLoader):
+             "WeightsMapper | None", getattr(model, "hf_to_vllm_mapper", None)
+         )
+ 
++    def _init_pp_weight_filter(self, model_config: ModelConfig) -> None:
++        """Record the hidden layers owned by this pipeline stage.
++
++        Kept separate from _init_ep_weight_filter on purpose: the EP
++        filter only arms itself when expert parallelism actually spans
++        more than one rank (its ep_size = dp*pcp*tp excludes PP), so it
++        stays dormant in the PP2 profile while the pipeline filter does
++        not.  Failure to determine the layer count disables the filter
++        instead of breaking the start.
++        """
++        from vllm.config import get_current_vllm_config
++
++        parallel_config = get_current_vllm_config().parallel_config
++        pp_size = parallel_config.pipeline_parallel_size
++        if pp_size <= 1:
++            return
++
++        # Asgard patch D3: the partition describes the TARGET checkpoint. A draft
++        # model from its own checkpoint (DFlash2: 5 layers named layers.0-4, built
++        # on the last stage only) must not be filtered with it: with
++        # VLLM_PP_LAYER_PARTITION=24,24 get_pp_indices raises (sum 48 != 5), without
++        # it the last stage would silently skip the drafter's layers 0-2. MTP drafts
++        # live in the target checkpoint and keep the filter.
++        _d3_target = get_current_vllm_config().model_config
++        if (
++            _d3_target is not None
++            and model_config is not _d3_target
++            and model_config.model != _d3_target.model
++        ):
++            self.local_layers = None
++            logger.info(
++                "Asgard patch D3: PP weight filter off for %s (not the target "
++                "checkpoint %s)",
++                model_config.model,
++                _d3_target.model,
++            )
++            return
++
++        num_layers = getattr(
++            model_config.hf_text_config, "num_hidden_layers", None
++        )
++        if not num_layers:
++            logger.warning_once(
++                "PP weight filter disabled: unknown num_hidden_layers."
++            )
++            return
++
++        from vllm.distributed import get_pp_group
++
++        pp_rank = get_pp_group().rank_in_group
++        self.local_layers = compute_local_layer_ids(
++            int(num_layers), pp_size, pp_rank
++        )
++        layers = self.local_layers.layers
++        logger.info_once(
++            "PP weight filter: pp_rank=%d/%d keeps layers %d..%d "
++            "(mtp=%s); foreign-layer tensors are skipped before they "
++            "are read from disk",
++            pp_rank,
++            pp_size,
++            layers.start,
++            layers.stop - 1,
++            self.local_layers.owns_mtp,
++        )
++
+     def _init_ep_weight_filter(
+         self, model: nn.Module, model_config: ModelConfig
+     ) -> None:
+@@ -574,6 +643,7 @@ class DefaultModelLoader(BaseModelLoader):
+ 
+         self._init_ep_weight_filter(model, model_config)
+         self._init_mm_encoder_only_weight_filter(model, model_config)
++        self._init_pp_weight_filter(model_config)
+ 
+         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+ 
+diff --git a/vllm/model_executor/model_loader/ep_weight_filter.py b/vllm/model_executor/model_loader/ep_weight_filter.py
+index c83d21d62e..1ef3ed148f 100644
+--- a/vllm/model_executor/model_loader/ep_weight_filter.py
++++ b/vllm/model_executor/model_loader/ep_weight_filter.py
+@@ -9,6 +9,7 @@ majority of storage I/O for MoE models (experts typically account for
+ """
+ 
+ import regex as re
++from typing import NamedTuple
+ 
+ # Matches per-expert weight names like ".experts.42.gate_proj.weight".
+ # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
+@@ -16,6 +17,12 @@ import regex as re
+ # tensor is loaded and sliced later by RoutedExperts.weight_loader.
+ _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
+ 
++# Matches the transformer-layer index in names such as
++# ".layers.17.mlp.experts.3.gate_proj.weight". Attention, MoE, norm
++# and PLE sub-modules all carry it, which is what makes pipeline
++# filtering possible (see compute_local_layer_ids).
++_LAYER_ID_RE = re.compile(r"\.layers\.(\d+)\.")
++
+ 
+ def parse_expert_id(weight_name: str) -> int | None:
+     """Return the expert id embedded in *weight_name*, or `None` if it is
+@@ -99,12 +106,63 @@ def compute_eplb_local_expert_ids(
+     return {initial_map[p] for p in local_physical}
+ 
+ 
++class LocalLayerIds(NamedTuple):
++    """Hidden layers owned by one pipeline stage, plus MTP ownership."""
++
++    layers: range
++    owns_mtp: bool
++
++
++def compute_local_layer_ids(
++    num_hidden_layers: int,
++    pp_size: int,
++    pp_rank: int,
++) -> LocalLayerIds | None:
++    """Return the hidden layers owned by *pp_rank* (``None`` when PP==1).
++
++    Every pipeline stage builds only its own slice of the transformer,
++    yet the loader walks the whole checkpoint and the model silently
++    drops foreign layers: on a 76 GiB checkpoint with PP=2 each stage
++    reads about twice what it needs, and both stages compete for the
++    same NVMe.  Knowing the slice upfront lets the iterator skip those
++    tensors *before* they are read (see should_skip_weight).
++
++    The range comes from vLLM's own :func:`get_pp_indices`, i.e. it
++    honours VLLM_PP_LAYER_PARTITION and cannot drift from the actual
++    placement - models/qwen4_exp/nvidia/model_state.py validates PLE
++    the same way.  ``mtp.*`` tensors are NOT part of that range: the
++    multi-token-prediction draft sits on the last stage, which is
++    reported separately as :attr:`LocalLayerIds.owns_mtp`.
++    """
++    if pp_size <= 1:
++        return None
++    from vllm.distributed.utils import get_pp_indices
++
++    start, end = get_pp_indices(num_hidden_layers, pp_rank, pp_size)
++    return LocalLayerIds(range(start, end), pp_rank == pp_size - 1)
++
++
+ def should_skip_weight(
+     weight_name: str,
+     local_expert_ids: set[int] | None,
++    local_layers: LocalLayerIds | None = None,
+ ) -> bool:
+-    """Return `True` if *weight_name* is an expert weight that does not
+-    belong to the local rank and should be skipped during loading."""
++    """Return `True` if *weight_name* does not belong to the local rank
++    and should be skipped *before* it is read from disk.
++
++    Two independent filters apply, both of them pure I/O savings:
++    pipeline parallelism (layers owned by another stage) and expert
++    parallelism (experts owned by another rank).  A skipped tensor is
++    by construction one the local model would never consume.
++    """
++    if local_layers is not None:
++        if weight_name.startswith("mtp."):
++            if not local_layers.owns_mtp:
++                return True
++        else:
++            m = _LAYER_ID_RE.search(weight_name)
++            if m is not None and int(m.group(1)) not in local_layers.layers:
++                return True
+     if local_expert_ids is None:
+         return False
+     eid = parse_expert_id(weight_name)
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index b6ac788efc..dade8fe629 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1108,6 +1108,7 @@ def safetensors_weights_iterator(
+     use_tqdm_on_load: bool,
+     safetensors_load_strategy: str | None = None,
+     local_expert_ids: set[int] | None = None,
++    local_layers=None,
+     *,
+     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+@@ -1203,7 +1204,7 @@ def safetensors_weights_iterator(
+             with open(st_file, "rb") as f:
+                 state_dict = load(f.read())
+             for name, param in state_dict.items():
+-                if not should_skip_weight(name, local_expert_ids):
++                if not should_skip_weight(name, local_expert_ids, local_layers):
+                     yield name, param
+         elif safetensors_load_strategy == "torchao":
+             # we can't load flattened torchao tensor subclasses directly into the model
+@@ -1220,7 +1221,7 @@ def safetensors_weights_iterator(
+             with safe_open(st_file, framework="pt") as f:
+                 state_dict = {}
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if should_skip_weight(name, local_expert_ids, local_layers):
+                         continue
+                     state_dict[name] = f.get_tensor(name)
+ 
+@@ -1238,7 +1239,7 @@ def safetensors_weights_iterator(
+         else:
+             with safe_open(st_file, framework="pt") as f:
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if should_skip_weight(name, local_expert_ids, local_layers):
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
-From 78c43d17cd5b1bf1c252ad9f85483576b7ab98f1 Mon Sep 17 00:00:00 2001
+From fd6083a9ac2be1f9fa58ed62f80b7a838e44cf84 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 02/20] VLLM_MARLIN_REPACK_STAGED: free host RAM between
+Subject: [PATCH 02/23] VLLM_MARLIN_REPACK_STAGED: free host RAM between
  modules
 
 Collect garbage and empty the allocator cache between quantized modules
@@ -15,10 +15,10 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 11 insertions(+)
 
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 22e2a50d6e..d9f3ddca15 100644
+index 23e07303ad..90109ef384 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -208,6 +208,7 @@ if TYPE_CHECKING:
+@@ -209,6 +209,7 @@ if TYPE_CHECKING:
      VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
      VLLM_RAY_EXTRA_ENV_VARS_TO_COPY: str = ""
      VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
@@ -26,7 +26,7 @@ index 22e2a50d6e..d9f3ddca15 100644
      VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
      VLLM_HUMMING_USE_F16_ACCUM: bool = False
-@@ -1735,6 +1736,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1752,6 +1753,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_MODEL_REDIRECT_PATH": lambda: os.environ.get(
          "VLLM_MODEL_REDIRECT_PATH", None
      ),
@@ -37,10 +37,10 @@ index 22e2a50d6e..d9f3ddca15 100644
      "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
          os.environ.get("VLLM_MARLIN_USE_ATOMIC_ADD", "0") == "1"
 diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
-index f4d8a4f13a..415ed68385 100644
+index d8eb3a3860..7f9b700145 100644
 --- a/vllm/model_executor/model_loader/utils.py
 +++ b/vllm/model_executor/model_loader/utils.py
-@@ -284,6 +284,13 @@ def process_weights_after_loading(
+@@ -291,6 +291,13 @@ def process_weights_after_loading(
              # Repacking transients above can leave large amounts of memory in
              # the caching allocator, which starves the OS on UMA devices.
              release_device_memory_under_pressure(target_device)

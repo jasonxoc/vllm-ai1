@@ -1,0 +1,1048 @@
+From 9fd7a8d0044f4dd96e15e92204044a3836d7833d Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Fri, 25 Dec 2026 04:49:15 +0000
+Subject: [PATCH 28/28] Hy4.1-flash on sm_80: Triton sparse MLA and IndexPool,
+ Marlin W4A16 for W4A8-FP8, INT8 Engram
+
+FlashMLA and DeepGEMM are SM90+, so hy_v4_flash had no attention or indexer path on sm_80.
+
+- sm80_sparse_mla.py: Triton split-K sparse MLA (latent 512 + rope 64) with per-head sinks over a
+  BF16 cache. sm80_backend.py binds it as FlashSM80SparseBackend / FlashSM80SWABackend and, for
+  hy_v4-built DFly layers without sinks, HYV4SM80SparseBackend.
+- sm80_indexpool.py: Triton paged IndexPool logits in place of DeepGEMM; E4M3 decoded to FP16
+  by bit shift. indexpool_ops.py quantizes FP8 via integer E4M3 bits on sm_80.
+- compressed_indexer.py: no DeepGEMM requirement on sm_80, routes to the Triton logits, pads the
+  indexer to 16 heads.
+- attention.py (hy_v4, hy_v4_flash): accept capability 8 and pick the sm_80 backends.
+- W4A8-FP8 (no FP8 activations below SM89): pack-quantized linears -> CompressedTensorsWNA16,
+  MoE -> CompressedTensorsWNA16MoEMethod (Marlin W4A16).
+- dfly.py: skip the empty Marlin w_zp placeholder in the required-weights check.
+- _custom_ops.py: ihc_boundary_supported is False below SM90 (no sm_80 image; Triton/torch fallback).
+- VLLM_HY_ENGRAM_INT8=1: Engram rows quantized to INT8 with a BF16 row scale at load, pinned in
+  host RAM (~30 GiB per TP rank instead of ~59 GiB BF16).
+
+ai0, TP2 on two A100-class cards, DFly2.1 k=5: 171.9 t/s one-stream decode at 151k context.
+---
+ vllm/_custom_ops.py                           |   3 +
+ .../compressed_tensors/compressed_tensors.py  |  14 +
+ .../compressed_tensors_moe.py                 |  16 +
+ vllm/models/hy_v4/nvidia/attention.py         |  23 +-
+ vllm/models/hy_v4/nvidia/dfly.py              |   4 +
+ vllm/models/hy_v4_flash/common/engram.py      |  50 +++
+ vllm/models/hy_v4_flash/common/model.py       |  11 +-
+ vllm/models/hy_v4_flash/nvidia/attention.py   |  11 +-
+ .../hy_v4_flash/nvidia/compressed_indexer.py  |  32 +-
+ .../hy_v4_flash/nvidia/indexpool_ops.py       |  32 +-
+ .../models/hy_v4_flash/nvidia/sm80_backend.py | 101 ++++++
+ .../hy_v4_flash/nvidia/sm80_indexpool.py      | 157 +++++++++
+ .../hy_v4_flash/nvidia/sm80_sparse_mla.py     | 303 ++++++++++++++++++
+ 13 files changed, 743 insertions(+), 14 deletions(-)
+ create mode 100644 vllm/models/hy_v4_flash/nvidia/sm80_backend.py
+ create mode 100644 vllm/models/hy_v4_flash/nvidia/sm80_indexpool.py
+ create mode 100644 vllm/models/hy_v4_flash/nvidia/sm80_sparse_mla.py
+
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+index aafa7469b4..a296fa132f 100644
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -2462,6 +2462,9 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+         and hidden_size % 64 == 0
+         and hidden_size <= 8192
+         and hasattr(torch.ops._C, "ihc_boundary")
++        # SM80 patch: the precompiled ihc_boundary kernel has no sm_80 image
++        # ("no kernel image is available"); callers fall back to Triton/torch.
++        and torch.cuda.get_device_capability() >= (9, 0)
+     )
+ 
+ 
+diff --git a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+index 57fd53dde7..11cfed3b9d 100644
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -968,6 +968,20 @@ class CompressedTensorsConfig(QuantizationConfig):
+         if self._is_mxfp8(weight_quant):
+             return CompressedTensorsW8A8Mxfp8()
+ 
++        if (
++            self._is_fp8_w4a8(weight_quant, input_quant)
++            and format == CompressionFormat.pack_quantized.value
++            and not current_platform.has_device_capability(89)
++        ):
++            # SM80 patch: no FP8 activations; INT4 group weights run W4A16.
++            return CompressedTensorsWNA16(
++                num_bits=weight_quant.num_bits,
++                strategy=weight_quant.strategy,
++                symmetric=weight_quant.symmetric,
++                group_size=weight_quant.group_size,
++                layer_name=layer_name,
++            )
++
+         if self._is_fp8_w4a8(weight_quant, input_quant):
+             return CompressedTensorsW4A8Fp8(
+                 num_bits=weight_quant.num_bits,
+diff --git a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py
+index 0be8558205..01b0b780c8 100644
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py
+@@ -230,6 +230,22 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
+             return CompressedTensorsW8A8Int8MoEMethod(
+                 weight_quant, input_quant, layer.moe_config
+             )
++        elif quant_config._is_fp8_w4a8(
++            weight_quant, input_quant
++        ) and not current_platform.has_device_capability(89):
++            # SM80 patch: no FP8 activations below SM89. The INT4 group weights
++            # are the W4A16 pack-quantized layout, so serve them through Marlin
++            # W4A16 and leave activations in BF16.
++            from .compressed_tensors_moe_wna16 import (
++                CompressedTensorsWNA16MoEMethod,
++            )
++
++            logger.info_once(
++                "SM80: serving W4A8-FP8 MoE experts as W4A16 (CompressedTensorsWNA16MoEMethod)"
++            )
++            return CompressedTensorsWNA16MoEMethod(
++                weight_quant, None, layer.moe_config
++            )
+         elif quant_config._is_fp8_w4a8(weight_quant, input_quant):
+             from .compressed_tensors_moe_w4a8_fp8 import (
+                 CompressedTensorsW4A8Fp8MoEMethod,
+diff --git a/vllm/models/hy_v4/nvidia/attention.py b/vllm/models/hy_v4/nvidia/attention.py
+index 4fed73e22f..8e7cb79d94 100644
+--- a/vllm/models/hy_v4/nvidia/attention.py
++++ b/vllm/models/hy_v4/nvidia/attention.py
+@@ -335,7 +335,12 @@ class HYV4MLAAttention(nn.Module):
+         # Do not silently degrade sparse layers into dense attention. Probe the
+         # sparse MLA backend directly and fail fast with the real error.
+         kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
+-        if self.is_sparse:
++        # SM80 patch: no registered sparse MLA backend on Ampere; the layer binds
++        # HYV4SM80SparseBackend directly below.
++        _sm80 = current_platform.get_device_capability() is not None and (
++            current_platform.get_device_capability().major == 8
++        )
++        if self.is_sparse and not _sm80:
+             try:
+                 get_attn_backend(
+                     head_size=self.kv_lora_rank + self.qk_rope_head_dim,
+@@ -497,6 +502,12 @@ class HYV4MLAAttention(nn.Module):
+                 sinks = self.learnable_sink_param
+                 self._force_sparse_mqa()
+ 
++        if _sm80 and self.is_sparse and sink_backend is None:
++            from vllm.models.hy_v4_flash.nvidia.sm80_backend import (
++                HYV4SM80SparseBackend,
++            )
++
++            sink_backend = HYV4SM80SparseBackend
+         extra_impl_args = {} if sinks is None else {"sinks": sinks}
+         self.mla_attn = MLAAttention(
+             num_heads=self.num_local_heads,
+@@ -597,6 +608,16 @@ class HYV4MLAAttention(nn.Module):
+ 
+             return FlashSM120SparseBackend
+ 
++        if current_platform.get_device_capability() is not None and (
++            current_platform.get_device_capability().major == 8
++        ):
++            # SM80 patch: Triton sparse MLA with sinks over a BF16 cache.
++            from vllm.models.hy_v4_flash.nvidia.sm80_backend import (
++                HYV4SM80SparseBackend,
++            )
++
++            if self.is_sparse and kv_cache_dtype in ("auto", "bfloat16"):
++                return HYV4SM80SparseBackend
+         from .flashmla_sparse import HYV4FlashMLASparseBackend
+ 
+         # Mirror how the selector derives the configuration-dependent inputs so
+diff --git a/vllm/models/hy_v4/nvidia/dfly.py b/vllm/models/hy_v4/nvidia/dfly.py
+index aa341d2475..dce8fad2b4 100644
+--- a/vllm/models/hy_v4/nvidia/dfly.py
++++ b/vllm/models/hy_v4/nvidia/dfly.py
+@@ -634,6 +634,10 @@ class HYV4DFlyForCausalLM(nn.Module):
+         if self.has_own_lm_head and self.lm_head is not None:
+             named_params.extend(self.lm_head.named_parameters(prefix="lm_head"))
+         for name, param in named_params:
++            # SM80 patch: symmetric W4A16 Marlin (the W4A8 lc_proj fallback)
++            # registers an empty `w_zp` placeholder that no checkpoint carries.
++            if name.endswith(".w_zp"):
++                continue
+             # No checkpoint KV scheme is supported; these backend placeholders
+             # retain their initialized unit scales and zero points.
+             if ".mla_attn." in name and name.rsplit(".", 1)[-1] in (
+diff --git a/vllm/models/hy_v4_flash/common/engram.py b/vllm/models/hy_v4_flash/common/engram.py
+index b3cce70bcd..6636891f07 100644
+--- a/vllm/models/hy_v4_flash/common/engram.py
++++ b/vllm/models/hy_v4_flash/common/engram.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Flash frozen n-gram embeddings with TP head sharding and V2 lookback."""
+ 
++import os
+ from collections.abc import Iterable
+ 
+ import numpy as np
+@@ -259,8 +260,55 @@ class FlashEmbedding(nn.Module):
+             loaded.add(name)
+         return loaded
+ 
++    def _load_int8(self, value: torch.Tensor) -> None:
++        """SM80 patch (VLLM_HY_ENGRAM_INT8=1): store this rank's BF16 table rows
++        as INT8 with one BF16 absmax scale per row. Halves the table (63.5B
++        rows x 1 byte), so a CPU-offloaded table fits in pinned host RAM. The
++        lookup RMS-normalizes each row, so the row scale cancels out."""
++        rows = self.vocab_end - self.vocab_start
++        src = value[self.vocab_start : self.vocab_end]
++        storage = (
++            {"device": "cpu", "pin_memory": True}
++            if self.cpu_offload
++            else {"device": torch.device("cuda", torch.cuda.current_device())}
++        )
++        weight = torch.empty((rows, self.dim), dtype=torch.int8, **storage)
++        scale = torch.empty((rows,), dtype=torch.bfloat16, **storage)
++        device = torch.device("cuda", torch.cuda.current_device())
++        chunk = 1 << 21
++        for r0 in range(0, rows, chunk):
++            r1 = min(rows, r0 + chunk)
++            x = src[r0:r1].to(device).float()
++            s = (x.abs().amax(1).clamp_min(1e-30) / 127.0).to(torch.bfloat16)
++            q = torch.round(x / s.float()[:, None]).clamp_(-127, 127).to(torch.int8)
++            weight[r0:r1].copy_(q)
++            scale[r0:r1].copy_(s)
++        torch.cuda.synchronize(device)
++        self.embedding.weight.data = weight
++        if self.embedding.weight_scale_inv is None:
++            self.embedding.weight_scale_inv = nn.Parameter(scale, requires_grad=False)
++            set_weight_attrs(
++                self.embedding.weight_scale_inv, {"weight_loader": self._load_shard}
++            )
++        else:
++            self.embedding.weight_scale_inv.data = scale
++        self.fp8 = True  # "has row scales"
++        self._uva_weight = None
++        self._uva_scale = None
++
+     def _load_shard(self, parameter, value):
+         is_weight = parameter is self.embedding.weight
++        if (
++            is_weight
++            and value.dtype == torch.bfloat16
++            and os.environ.get("VLLM_HY_ENGRAM_INT8", "0") not in ("", "0")
++        ):
++            if tuple(value.shape) != (self.num_embeddings, self.dim):
++                raise ValueError(
++                    f"Invalid Engram table: {tuple(value.shape)}/{value.dtype}"
++                )
++            self._load_int8(value)
++            return
+         expected = (
+             (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
+         )
+@@ -357,6 +405,8 @@ class FlashEngram(nn.Module):
+             dtype = (
+                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
+             )
++            if os.environ.get("VLLM_HY_ENGRAM_INT8", "0") not in ("", "0"):
++                dtype = torch.int8  # SM80 patch: dummy INT8 table, no row scales
+         self.multi_head_embedding = FlashEmbedding(
+             sizes, layout.head_dim, dtype, storage.cpu_offload
+         )
+diff --git a/vllm/models/hy_v4_flash/common/model.py b/vllm/models/hy_v4_flash/common/model.py
+index 7f601847c9..24540c678e 100644
+--- a/vllm/models/hy_v4_flash/common/model.py
++++ b/vllm/models/hy_v4_flash/common/model.py
+@@ -121,6 +121,14 @@ class HYV4FlashModelMixin(nn.Module):
+                     target = f"layers.{layer}.engram_layer.{local_name}"
+                     self._record_part(target, part)
+                     loaded.add(target)
++                    # SM80 patch: VLLM_HY_ENGRAM_INT8 derives the row scales from
++                    # the BF16 table, so they count as loaded with it.
++                    table = self.layers[int(layer)].engram_layer.multi_head_embedding
++                    if (
++                        local_name == "multi_head_embedding.embedding.weight"
++                        and table.embedding.weight.dtype == torch.int8
++                    ):
++                        loaded.add(target.removesuffix("weight") + "weight_scale_inv")
+                 continue
+             expert = _EXPERT_WEIGHT.fullmatch(name)
+             if expert:
+@@ -212,7 +220,8 @@ class HYV4FlashModelMixin(nn.Module):
+                 prefix + "multi_head_embedding.embedding.weight",
+             }
+             embedding = self.layers[layer_id - 1].engram_layer.multi_head_embedding
+-            if embedding.fp8:
++            # SM80 patch: INT8 tables derive their scales at load (VLLM_HY_ENGRAM_INT8).
++            if embedding.fp8 and embedding.embedding.weight.dtype != torch.int8:
+                 required.add(prefix + "multi_head_embedding.embedding.weight_scale_inv")
+             missing = required - self.loaded_parts.keys()
+             if missing:
+diff --git a/vllm/models/hy_v4_flash/nvidia/attention.py b/vllm/models/hy_v4_flash/nvidia/attention.py
+index 4be676e88a..c4cbb57c49 100644
+--- a/vllm/models/hy_v4_flash/nvidia/attention.py
++++ b/vllm/models/hy_v4_flash/nvidia/attention.py
+@@ -79,11 +79,16 @@ class HYV4FlashAttention(HYV4MLAAttention):
+         self.gated_mla = config.gated_mla
+         self.learnable_sink = config.learnable_sink
+         capability = current_platform.get_device_capability()
+-        if capability is None or capability.major not in (9, 10, 12):
+-            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
++        if capability is None or capability.major not in (8, 9, 10, 12):
++            raise NotImplementedError("Flash MLA requires Ampere, Hopper or Blackwell GPUs")
+         sparse_backend: type[AttentionBackend]
+         swa_backend: type[AttentionBackend]
+-        if capability.major == 12:
++        if capability.major == 8:
++            # SM80 patch: Triton sparse MLA over a BF16 cache.
++            from .sm80_backend import FlashSM80SparseBackend, FlashSM80SWABackend
++
++            sparse_backend, swa_backend = FlashSM80SparseBackend, FlashSM80SWABackend
++        elif capability.major == 12:
+             # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
+             from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
+ 
+diff --git a/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py b/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py
+index 8679870ceb..6272226ba5 100644
+--- a/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py
++++ b/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py
+@@ -28,12 +28,15 @@ from vllm.utils.platform_utils import num_compute_units
+ from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
+ from .indexpool_ops import pool_quantize_write, quantize_query, select_expand_groups
+ from .indexpool_prepare import prepare_groups, write_tails
++from .sm80_indexpool import sm80_indexpool_logits
+ 
+ 
+ class FlashCompressedIndexer(nn.Module):
+     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
+         super().__init__()
+-        if not has_deep_gemm():
++        # SM80 patch: Ampere scores pool pages with sm80_indexpool's Triton kernel.
++        self.sm80 = current_platform.get_device_capability().major == 8
++        if not self.sm80 and not has_deep_gemm():
+             raise RuntimeError("Flash IndexPool requires DeepGEMM paged MQA")
+         self.ratio = config.compressed_indexer_compress_ratio
+         self.group_budget = config.compressed_indexer_group_topk - 1
+@@ -162,7 +165,10 @@ class FlashCompressedIndexer(nn.Module):
+             self.head_weight_projection(hidden_states)[0][:tokens],
+             positions[..., :tokens],
+             self.rope_parameters,
+-            32 if self.num_heads <= 32 else 64,
++            # SM80 patch: the Triton scorer takes any power of two >= 16.
++            (max(16, 1 << (self.num_heads - 1).bit_length()) if self.sm80 else 32)
++            if self.num_heads <= 32
++            else 64,
+         )
+         quant_q = quant_q[:, None]
+         mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights, torch.float32)
+@@ -183,10 +189,30 @@ class FlashCompressedIndexer(nn.Module):
+             bounds = upper[begin:end]
+             lengths = score_lengths[begin:end]
+             indices = owner[begin:end] if self.varlen else None
++            table = token_table[begin:end]
++            if self.sm80:
++                logits = sm80_indexpool_logits(
++                    quant_q[begin:end],
++                    cache,
++                    weights[begin:end],
++                    lengths,
++                    table,
++                    width,
++                )
++                select_expand_groups(
++                    logits,
++                    bounds,
++                    self.group_budget,
++                    logical[begin:end],
++                    live[begin:end],
++                    self.ratio,
++                    output[begin:end],
++                    self.topk,
++                )
++                continue
+             schedule = get_paged_mqa_logits_metadata(
+                 lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
+             )
+-            table = token_table[begin:end]
+             logits = fp8_fp4_paged_mqa_logits(
+                 (
+                     quant_q[begin:end],
+diff --git a/vllm/models/hy_v4_flash/nvidia/indexpool_ops.py b/vllm/models/hy_v4_flash/nvidia/indexpool_ops.py
+index 3c3e8b1482..f92f77f635 100644
+--- a/vllm/models/hy_v4_flash/nvidia/indexpool_ops.py
++++ b/vllm/models/hy_v4_flash/nvidia/indexpool_ops.py
+@@ -14,6 +14,13 @@ from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+ from vllm.triton_utils import tl, tldevice, triton
+ from vllm.utils.math_utils import round_up
+ 
++# SM80 patch: Triton has no fp8e4nv below SM89; quantize through integer bits.
++from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
++    f32_to_e4m3_bits,
++    sm80_fp8_fallback,
++)
++
++
+ INDEX_DIM = 128
+ _ROPE_DIM = 64
+ _HALF = 32
+@@ -70,7 +77,7 @@ def _rope_frequency(
+ 
+ 
+ @triton.jit
+-def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
++def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr, SM80: tl.constexpr):
+     """RoPE the last 64 lanes, then FWHT and power-of-two FP8 quantize.
+ 
+     Inputs are fp32 holding BF16 values: `a0`/`a1` are lanes 0..63 and
+@@ -100,10 +107,16 @@ def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
+     ratio = tldevice.div_rn(tl.maximum(amax, 1e-4), 448.0)
+     scale = tldevice.exp2(tldevice.ceil(tldevice.log2(ratio)))
+     inverse = (1.0 / scale)[:, None]
+-    q0 = tl.clamp(y0 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+-    q1 = tl.clamp(y1 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+-    q2 = tl.clamp(y2 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+-    q3 = tl.clamp(y3 * inverse, -448.0, 448.0).to(tl.float8e4nv)
++    if SM80:
++        q0 = f32_to_e4m3_bits(tl.clamp(y0 * inverse, -448.0, 448.0))
++        q1 = f32_to_e4m3_bits(tl.clamp(y1 * inverse, -448.0, 448.0))
++        q2 = f32_to_e4m3_bits(tl.clamp(y2 * inverse, -448.0, 448.0))
++        q3 = f32_to_e4m3_bits(tl.clamp(y3 * inverse, -448.0, 448.0))
++    else:
++        q0 = tl.clamp(y0 * inverse, -448.0, 448.0).to(tl.float8e4nv)
++        q1 = tl.clamp(y1 * inverse, -448.0, 448.0).to(tl.float8e4nv)
++        q2 = tl.clamp(y2 * inverse, -448.0, 448.0).to(tl.float8e4nv)
++        q3 = tl.clamp(y3 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+     return q0, q1, q2, q3, scale
+ 
+ 
+@@ -148,6 +161,7 @@ def _quantize_query_kernel(
+     S1: tl.constexpr,
+     S2: tl.constexpr,
+     BM: tl.constexpr,
++    SM80: tl.constexpr,
+ ):
+     row = tl.program_id(0) * BM + tl.arange(0, BM)
+     token = row // PADDED_HEADS
+@@ -165,7 +179,9 @@ def _quantize_query_kernel(
+     frequency = _rope_frequency(
+         Pos, Inv, token, live, POS_PLANE, POS_STRIDE, THREE, INTERLEAVED, S0, S1, S2
+     )
+-    q0, q1, q2, q3, scale = _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM)
++    q0, q1, q2, q3, scale = _rotate_fwht_quantize(
++        a0, a1, even, odd, frequency, BM, SM80
++    )
+     _store_quant(Quant, row.to(tl.int64) * 128, q0, q1, q2, q3, in_bounds)
+     weight = tl.load(HeadWeights + token * HEAD_WEIGHT_TOKEN + head, live, 0)
+     weight = weight.to(tl.float32) * WEIGHT_SCALE * scale
+@@ -224,6 +240,7 @@ def _pool_quantize_write_kernel(
+     S1: tl.constexpr,
+     S2: tl.constexpr,
+     BM: tl.constexpr,
++    SM80: tl.constexpr,
+ ):
+     slot = tl.program_id(0) * BM + tl.arange(0, BM)
+     in_bounds = slot < slots
+@@ -260,6 +277,7 @@ def _pool_quantize_write_kernel(
+         odd.to(tl.float32),
+         frequency,
+         BM,
++        SM80,
+     )
+ 
+     group = tl.load(Groups + slot64, live, 0).to(tl.int64)
+@@ -352,6 +370,7 @@ def quantize_query(
+             PADDED_HEADS=padded_heads,
+             WEIGHT_SCALE=heads**-0.5 * INDEX_DIM**-0.5,
+             BM=block,
++            SM80=sm80_fp8_fallback(),
+             enable_fp_fusion=False,
+             **_rope_arguments(positions, parameters, query.device),
+         )
+@@ -417,6 +436,7 @@ def pool_quantize_write(
+         EPS=eps,
+         MX=mx_scales,
+         BM=block,
++        SM80=sm80_fp8_fallback(),
+         enable_fp_fusion=False,
+         **_rope_arguments(positions, parameters, projection.device),
+     )
+diff --git a/vllm/models/hy_v4_flash/nvidia/sm80_backend.py b/vllm/models/hy_v4_flash/nvidia/sm80_backend.py
+new file mode 100644
+index 0000000000..041a679f15
+--- /dev/null
++++ b/vllm/models/hy_v4_flash/nvidia/sm80_backend.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM80 patch: Hy4-flash sparse and sliding MLA on Ampere through Triton.
++
++FlashMLA and FlashInfer's sparse MLA kernels need SM90+. These backends keep
++the FlashMLA-sparse metadata, index conversion and BF16 cache layout, and
++replace only the kernel call with `sm80_sparse_mla`, which takes the per-head
++learnable sink. The KV cache stays BF16 (no `fp8_ds_mla` on SM80).
++"""
++
++import torch
++
++from .sm80_sparse_mla import sm80_sparse_mla
++from vllm.models.hy_v4.nvidia.flashmla_sparse import (
++    HYV4FlashMLASparseBackend,
++    HYV4FlashMLASparseImpl,
++)
++
++from .swa import FlashSparseBackend, FlashSparseImpl, FlashSWABackend
++
++
++class _SM80KernelMixin:
++    """Replaces the FlashMLA BF16 sparse kernel call with `sm80_sparse_mla`."""
++
++    def _sm80_init(self) -> None:
++        if self.kv_cache_dtype not in ("auto", "bfloat16"):
++            raise NotImplementedError(
++                f"Hy4-flash on SM80 needs a BF16 KV cache, got {self.kv_cache_dtype}"
++            )
++        self._flashinfer_decode = False
++        self.supports_dense_mha_prefill = False
++
++    def _bf16_flash_mla_kernel(
++        self,
++        q: torch.Tensor,
++        kv_c_and_k_pe_cache: torch.Tensor,
++        topk_indices: torch.Tensor,
++        topk_length: torch.Tensor | None = None,
++        actual_num_heads: int | None = None,
++        out: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if actual_num_heads is None:
++            actual_num_heads = q.shape[1]
++        q = q[:, :actual_num_heads]
++        sinks = self._sinks_for_query(q, head_dim=1, kernel_heads=actual_num_heads)
++        if out is not None:
++            out = out[:, :actual_num_heads]
++        kv = kv_c_and_k_pe_cache.reshape(-1, kv_c_and_k_pe_cache.shape[-1])
++        return sm80_sparse_mla(
++            q,
++            kv,
++            topk_indices.reshape(q.shape[0], -1),
++            topk_length,
++            self.softmax_scale,
++            sinks,
++            out=out,
++        )
++
++
++class FlashSM80Impl(_SM80KernelMixin, FlashSparseImpl):
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self._sm80_init()
++
++
++class HYV4SM80Impl(_SM80KernelMixin, HYV4FlashMLASparseImpl):
++    """Sink-capable sparse MLA for layers built by hy_v4 (the DFly drafter)."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self._sm80_init()
++
++
++class HYV4SM80SparseBackend(HYV4FlashMLASparseBackend):
++    @staticmethod
++    def get_impl_cls():
++        return HYV4SM80Impl
++
++    @classmethod
++    def supports_compute_capability(cls, capability) -> bool:
++        return capability.major >= 8
++
++
++class FlashSM80SparseBackend(FlashSparseBackend):
++    @staticmethod
++    def get_impl_cls():
++        return FlashSM80Impl
++
++    @classmethod
++    def supports_compute_capability(cls, capability) -> bool:
++        return capability.major >= 8
++
++
++class FlashSM80SWABackend(FlashSWABackend):
++    @staticmethod
++    def get_impl_cls():
++        return FlashSM80Impl
++
++    @classmethod
++    def supports_compute_capability(cls, capability) -> bool:
++        return capability.major >= 8
+diff --git a/vllm/models/hy_v4_flash/nvidia/sm80_indexpool.py b/vllm/models/hy_v4_flash/nvidia/sm80_indexpool.py
+new file mode 100644
+index 0000000000..8309f32047
+--- /dev/null
++++ b/vllm/models/hy_v4_flash/nvidia/sm80_indexpool.py
+@@ -0,0 +1,157 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM80 patch: IndexPool paged MQA logits without DeepGEMM.
++
++`logits[t, j] = sum_h w[t, h] * relu(q[t, h] . k[j]) * scale[j]` over the FP8
++pool pages written by `pool_quantize_write`. A page holds `PAGE` rows of 128
++E4M3 bytes followed by `PAGE` FP32 scales. E4M3 values are exact in BF16, so
++decoding both operands through integer bits and running a BF16 `tl.dot` with
++an FP32 accumulator matches DeepGEMM's FP8 MMA. Columns past a row's length
++are written as -inf.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _e4m3_to_f16_scaled(b):
++    """Raw E4M3 bytes -> FP16 holding value * 2**-8, exactly (subnormals too):
++    E4M3's exponent bias is 7, FP16's 15, so shifting the 7 magnitude bits into
++    FP16's exponent/mantissa fields rescales every encoding by 2**-8."""
++    x = b.to(tl.int16)
++    bits = ((x & 0x80) << 8) | ((x & 0x7F) << 7)
++    return bits.to(tl.float16, bitcast=True)
++
++
++@triton.jit
++def _indexpool_logits_kernel(
++    Q,
++    W,
++    Cache,
++    Table,
++    Len,
++    Out,
++    tokens,
++    width,
++    cache_block,
++    table_row,
++    table_cols,
++    out_row,
++    HEADS: tl.constexpr,
++    PAGE: tl.constexpr,
++    DIM: tl.constexpr,
++    ROWS: tl.constexpr,
++):
++    # ROWS consecutive query rows share one program, so speculative-decode
++    # rows of a request (same block table) decode each K page once.
++    t0 = tl.program_id(0) * ROWS
++    page = tl.program_id(1)
++    offs = page * PAGE + tl.arange(0, PAGE)
++    in_width = offs < width
++    heads = tl.arange(0, HEADS)
++    dims = tl.arange(0, DIM)
++    col = tl.minimum(page, table_cols - 1)
++    prev = tl.full([], -1, tl.int64)
++    k = tl.zeros([PAGE, DIM], dtype=tl.float16)
++    scale = tl.zeros([PAGE], dtype=tl.float32)
++    for r in range(ROWS):
++        t = (t0 + r).to(tl.int64)
++        if t < tokens:
++            length = tl.load(Len + t)
++            if page * PAGE >= length:
++                tl.store(Out + t * out_row + offs, float("-inf"), mask=in_width)
++            else:
++                block = tl.load(Table + t * table_row + col).to(tl.int64)
++                if block != prev:
++                    base = Cache + block * cache_block
++                    k = _e4m3_to_f16_scaled(
++                        tl.load(base + tl.arange(0, PAGE)[:, None] * DIM + dims[None, :])
++                    )
++                    scale = tl.load(
++                        (base + PAGE * DIM).to(tl.pointer_type(tl.float32))
++                        + tl.arange(0, PAGE)
++                    )
++                    prev = block
++                q = _e4m3_to_f16_scaled(
++                    tl.load(Q + (t * HEADS + heads[:, None]) * DIM + dims[None, :])
++                )
++                w = tl.load(W + t * HEADS + heads) * 65536.0
++                s = tl.dot(q, tl.trans(k))
++                s = tl.maximum(s, 0.0) * w[:, None]
++                logits = tl.sum(s, 0) * scale
++                logits = tl.where(offs < length, logits, float("-inf"))
++                tl.store(Out + t * out_row + offs, logits, mask=in_width)
++
++
++def sm80_indexpool_logits(
++    q: torch.Tensor,
++    cache: torch.Tensor,
++    weights: torch.Tensor,
++    lengths: torch.Tensor,
++    table: torch.Tensor,
++    width: int,
++) -> torch.Tensor:
++    """Args:
++        q: `[tokens, 1, heads, 128]` FP8 (float8_e4m3fn or uint8) queries.
++        cache: `[blocks, page, 132]` UINT8 pool pages.
++        weights: `[tokens, heads]` FP32, query scales folded in.
++        lengths: `[tokens]` int32 pool rows each token scores.
++        table: `[tokens, blocks]` int32 block table.
++        width: output columns (a multiple of the page size).
++    """
++    tokens = q.shape[0]
++    heads, dim = q.shape[-2], q.shape[-1]
++    page = cache.shape[1]
++    assert dim == 128 and cache.dtype == torch.uint8
++    # Pages may sit in a larger allocation (block stride > page bytes); each
++    # page itself is dense.
++    assert cache.stride(2) == 1 and cache.stride(1) == cache.shape[2], cache.stride()
++    out = torch.empty((tokens, width), dtype=torch.float32, device=q.device)
++    if tokens == 0:
++        return out
++    qb = q.reshape(tokens, heads, dim).contiguous().view(torch.uint8)
++    w = weights.reshape(tokens, heads).float().contiguous()
++    rows = 8
++    _indexpool_logits_kernel[(triton.cdiv(tokens, rows), triton.cdiv(width, page))](
++        qb,
++        w,
++        cache,
++        table,
++        lengths,
++        out,
++        tokens,
++        width,
++        cache.stride(0),
++        table.stride(0),
++        table.shape[1],
++        out.stride(0),
++        HEADS=heads,
++        PAGE=page,
++        DIM=dim,
++        ROWS=rows,
++        num_warps=4,
++    )
++    return out
++
++
++def reference_indexpool_logits(q, cache, weights, lengths, table, width):
++    tokens = q.shape[0]
++    heads = q.shape[-2]
++    page = cache.shape[1]
++    flat = cache.reshape(cache.shape[0], -1)
++    vals = flat[:, : page * 128].reshape(-1, page, 128).view(torch.float8_e4m3fn).float()
++    scales = flat[:, page * 128 : page * 132].contiguous().view(torch.float32)
++    qf = q.reshape(tokens, heads, 128).view(torch.float8_e4m3fn).float() if q.dtype == torch.uint8 else q.reshape(tokens, heads, 128).float()
++    out = torch.full((tokens, width), float("-inf"), device=q.device)
++    for t in range(tokens):
++        n = int(lengths[t])
++        pages = (n + page - 1) // page
++        blocks = table[t, :pages].long()
++        k = vals[blocks].reshape(-1, 128)
++        sc = scales[blocks].reshape(-1)
++        s = torch.relu(qf[t] @ k.T) * weights[t].float()[:, None]
++        lg = s.sum(0) * sc
++        out[t, :n] = lg[:n]
++    return out
+diff --git a/vllm/models/hy_v4_flash/nvidia/sm80_sparse_mla.py b/vllm/models/hy_v4_flash/nvidia/sm80_sparse_mla.py
+new file mode 100644
+index 0000000000..96acad36e0
+--- /dev/null
++++ b/vllm/models/hy_v4_flash/nvidia/sm80_sparse_mla.py
+@@ -0,0 +1,303 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM80 patch: Triton sparse MLA (latent 512 + rotary 64) with a per-head sink.
++
++Hy4-flash attends each query row to at most `topk` cache rows picked by its
++indexer (2048 for IndexPool layers, 512 for the sliding window). FlashMLA and
++FlashInfer's sparse kernels need SM90+, so on Ampere both layer kinds run here
++over a BF16 `[kv_c (512) | k_pe (64)]` cache.
++
++A row's keys are split across programs (split-K) when there are few rows, so
++one decode stream still fills the GPU; a merge kernel then folds the splits and
++the sink together. With many rows (prefill) each program finalizes its own row
++block directly, which needs no workspace.
++
++Sink semantics match FlashMLA: `out *= exp(lse) / (exp(lse) + exp(sink))`,
++with `lse` the natural-log sum over the selected keys (sink excluded).
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_D_NOPE = 512
++_D_PE = 64
++_BLOCK_H = 16
++_BLOCK_N = 32
++_LOG2E = 1.4426950408889634
++
++
++@triton.jit
++def _sparse_mla_kernel(
++    Q,
++    KV,
++    Idx,
++    Len,
++    Sink,
++    Out,
++    Lse,
++    PartO,
++    PartL,
++    sm_scale_log2,
++    num_heads,
++    topk,
++    keys_per_split,
++    stride_qt,
++    stride_qh,
++    stride_kv,
++    stride_it,
++    stride_ot,
++    stride_oh,
++    HAS_LEN: tl.constexpr,
++    HAS_SINK: tl.constexpr,
++    SPLIT: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    D_NOPE: tl.constexpr,
++    D_PE: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    hb = tl.program_id(1)
++    s = tl.program_id(2)
++    heads = hb * BLOCK_H + tl.arange(0, BLOCK_H)
++    mask_h = heads < num_heads
++    offs_d = tl.arange(0, D_NOPE)
++    offs_pe = tl.arange(0, D_PE)
++
++    q_base = Q + t * stride_qt + heads[:, None] * stride_qh
++    q_nope = tl.load(q_base + offs_d[None, :], mask=mask_h[:, None], other=0.0)
++    q_pe = tl.load(q_base + D_NOPE + offs_pe[None, :], mask=mask_h[:, None], other=0.0)
++
++    length = topk
++    if HAS_LEN:
++        length = tl.minimum(tl.load(Len + t), topk)
++    k_begin = s * keys_per_split
++    k_end = tl.minimum(k_begin + keys_per_split, length)
++
++    e_max = tl.full([BLOCK_H], float("-inf"), tl.float32)
++    e_sum = tl.zeros([BLOCK_H], tl.float32)
++    acc = tl.zeros([BLOCK_H, D_NOPE], tl.float32)
++
++    for start in range(k_begin, k_end, BLOCK_N):
++        offs_n = start + tl.arange(0, BLOCK_N)
++        in_range = offs_n < k_end
++        row = tl.load(Idx + t * stride_it + offs_n, mask=in_range, other=-1)
++        valid = in_range & (row >= 0)
++        row = tl.where(valid, row, 0).to(tl.int64)
++        kv_base = KV + row[:, None] * stride_kv
++        k_nope = tl.load(kv_base + offs_d[None, :], mask=valid[:, None], other=0.0)
++        k_pe = tl.load(kv_base + D_NOPE + offs_pe[None, :], mask=valid[:, None], other=0.0)
++        qk = tl.dot(q_nope, tl.trans(k_nope))
++        qk += tl.dot(q_pe, tl.trans(k_pe))
++        qk = qk * sm_scale_log2
++        qk = tl.where(valid[None, :], qk, float("-inf"))
++        n_max = tl.maximum(e_max, tl.max(qk, 1))
++        safe = tl.where(n_max == float("-inf"), 0.0, n_max)
++        alpha = tl.exp2(e_max - safe)
++        p = tl.exp2(qk - safe[:, None])
++        e_sum = e_sum * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(k_nope.dtype), k_nope)
++        e_max = n_max
++
++    if SPLIT:
++        # Unnormalized partials: o = acc / e_sum, l = log2-sum-exp (base 2).
++        o = acc / tl.where(e_sum == 0.0, 1.0, e_sum)[:, None]
++        l2 = tl.where(e_sum == 0.0, float("-inf"), e_max + tl.log2(e_sum))
++        nsplit = tl.num_programs(2)
++        part = (t * nsplit + s) * num_heads + heads
++        tl.store(PartO + part[:, None] * D_NOPE + offs_d[None, :], o, mask=mask_h[:, None])
++        tl.store(PartL + part, l2, mask=mask_h)
++    else:
++        l2 = tl.where(e_sum == 0.0, float("-inf"), e_max + tl.log2(e_sum))
++        denom = e_sum
++        m = e_max
++        if HAS_SINK:
++            sink2 = tl.load(Sink + heads, mask=mask_h, other=float("-inf")) * 1.4426950408889634
++            m_new = tl.maximum(m, sink2)
++            safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++            scale_acc = tl.exp2(m - safe)
++            acc = acc * scale_acc[:, None]
++            denom = e_sum * scale_acc + tl.exp2(sink2 - safe)
++        o = acc / tl.where(denom == 0.0, 1.0, denom)[:, None]
++        out_base = Out + t * stride_ot + heads[:, None] * stride_oh
++        tl.store(out_base + offs_d[None, :], o.to(Out.dtype.element_ty), mask=mask_h[:, None])
++        # Natural-log LSE over the selected keys; +inf for an empty row.
++        lse = tl.where(e_sum == 0.0, float("inf"), l2 * 0.6931471805599453)
++        tl.store(Lse + t * num_heads + heads, lse, mask=mask_h)
++
++
++@triton.jit
++def _merge_kernel(
++    PartO,
++    PartL,
++    Sink,
++    Out,
++    Lse,
++    num_heads,
++    stride_ot,
++    stride_oh,
++    NSPLIT: tl.constexpr,
++    HAS_SINK: tl.constexpr,
++    D_NOPE: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    h = tl.program_id(1)
++    offs_d = tl.arange(0, D_NOPE)
++    offs_s = tl.arange(0, NSPLIT)
++    part = (t * NSPLIT + offs_s) * num_heads + h
++    l2 = tl.load(PartL + part)
++    m = tl.max(l2, 0)
++    safe = tl.where(m == float("-inf"), 0.0, m)
++    w = tl.exp2(l2 - safe)
++    total = tl.sum(w, 0)
++    o = tl.load(PartO + part[:, None] * D_NOPE + offs_d[None, :])
++    acc = tl.sum(o * w[:, None], 0)
++    denom = total
++    if HAS_SINK:
++        sink2 = tl.load(Sink + h) * 1.4426950408889634
++        denom = total + tl.exp2(sink2 - safe)
++    res = acc / tl.where(denom == 0.0, 1.0, denom)
++    tl.store(Out + t * stride_ot + h * stride_oh + offs_d, res.to(Out.dtype.element_ty))
++    lse = tl.where(total == 0.0, float("inf"), (safe + tl.log2(tl.where(total == 0.0, 1.0, total))) * 0.6931471805599453)
++    tl.store(Lse + t * num_heads + h, lse)
++
++
++def _num_splits(tokens: int, head_blocks: int, topk: int, num_sms: int) -> int:
++    programs = tokens * head_blocks
++    if programs >= num_sms:
++        return 1
++    splits = 1
++    while (
++        splits < 32
++        and programs * splits * 2 <= 2 * num_sms
++        and topk // (splits * 2) >= 2 * _BLOCK_N
++    ):
++        splits *= 2
++    return splits
++
++
++_NUM_SMS: int | None = None
++
++
++def sm80_sparse_mla(
++    q: torch.Tensor,
++    kv: torch.Tensor,
++    indices: torch.Tensor,
++    lengths: torch.Tensor | None,
++    sm_scale: float,
++    sinks: torch.Tensor | None,
++    out: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Sparse MLA over flat KV rows.
++
++    Args:
++        q: `[tokens, heads, 576]` BF16 (unit stride on the last dim).
++        kv: `[rows, 576]` BF16 cache rows (any leading row stride).
++        indices: `[tokens, topk]` int32 global rows, -1 for none.
++        lengths: `[tokens]` int32 count of leading index slots to read, or None.
++        sm_scale: softmax scale applied to `q . k`.
++        sinks: `[heads]` fp32 sink logits, or None.
++        out: optional `[tokens, heads, 512]` destination.
++
++    Returns:
++        `(out [tokens, heads, 512], lse [tokens, heads] fp32 natural log)`.
++    """
++    global _NUM_SMS
++    tokens, heads, dim = q.shape
++    assert dim == _D_NOPE + _D_PE and q.stride(-1) == 1
++    kv = kv.reshape(-1, kv.shape[-1])
++    assert kv.shape[-1] >= dim and kv.stride(-1) == 1
++    indices = indices.reshape(tokens, -1)
++    topk = indices.shape[1]
++    if out is None:
++        out = q.new_empty((tokens, heads, _D_NOPE))
++    lse = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
++    if tokens == 0:
++        return out, lse
++    if _NUM_SMS is None:
++        _NUM_SMS = torch.cuda.get_device_properties(q.device).multi_processor_count
++    head_blocks = triton.cdiv(heads, _BLOCK_H)
++    splits = _num_splits(tokens, head_blocks, topk, _NUM_SMS)
++    keys_per_split = triton.cdiv(triton.cdiv(topk, splits), _BLOCK_N) * _BLOCK_N
++    has_len = lengths is not None
++    has_sink = sinks is not None
++    if splits > 1:
++        part_o = torch.empty(
++            (tokens, splits, heads, _D_NOPE), dtype=torch.float32, device=q.device
++        )
++        part_l = torch.empty((tokens, splits, heads), dtype=torch.float32, device=q.device)
++    else:
++        part_o = part_l = lse
++    _sparse_mla_kernel[(tokens, head_blocks, splits)](
++        q,
++        kv,
++        indices,
++        lengths if has_len else indices,
++        sinks if has_sink else lse,
++        out,
++        lse,
++        part_o,
++        part_l,
++        sm_scale * _LOG2E,
++        heads,
++        topk,
++        keys_per_split,
++        q.stride(0),
++        q.stride(1),
++        kv.stride(0),
++        indices.stride(0),
++        out.stride(0),
++        out.stride(1),
++        HAS_LEN=has_len,
++        HAS_SINK=has_sink,
++        SPLIT=splits > 1,
++        BLOCK_H=_BLOCK_H,
++        BLOCK_N=_BLOCK_N,
++        D_NOPE=_D_NOPE,
++        D_PE=_D_PE,
++        num_warps=8,
++        num_stages=2,
++    )
++    if splits > 1:
++        _merge_kernel[(tokens, heads)](
++            part_o,
++            part_l,
++            sinks if has_sink else lse,
++            out,
++            lse,
++            heads,
++            out.stride(0),
++            out.stride(1),
++            NSPLIT=splits,
++            HAS_SINK=has_sink,
++            D_NOPE=_D_NOPE,
++            num_warps=4,
++        )
++    return out, lse
++
++
++def reference_sparse_mla(q, kv, indices, lengths, sm_scale, sinks):
++    """PyTorch reference for tests."""
++    tokens, heads, _ = q.shape
++    kv = kv.reshape(-1, kv.shape[-1])[:, : _D_NOPE + _D_PE].float()
++    out = torch.zeros(tokens, heads, _D_NOPE, device=q.device)
++    lse = torch.full((tokens, heads), float("inf"), device=q.device)
++    for t in range(tokens):
++        idx = indices[t]
++        n = idx.shape[0] if lengths is None else min(int(lengths[t]), idx.shape[0])
++        idx = idx[:n]
++        idx = idx[idx >= 0].long()
++        if idx.numel() == 0:
++            continue
++        k = kv[idx]
++        s = (q[t].float() @ k.T) * sm_scale
++        m = s.max(-1, keepdim=True).values
++        p = torch.exp(s - m)
++        z = p.sum(-1, keepdim=True)
++        o = (p @ k[:, :_D_NOPE]) / z
++        l_ = (m + z.log()).squeeze(-1)
++        if sinks is not None:
++            o = o * torch.sigmoid(l_ - sinks.float())[:, None]
++        out[t] = o
++        lse[t] = l_
++    return out, lse
+-- 
+2.43.0
+

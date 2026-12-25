@@ -9,7 +9,7 @@ running on two CMP 170HX cards (sm_80).
 | Path | What it is |
 |---|---|
 | `BASE` | upstream vLLM commit that the patches apply to |
-| `patches/` | every source change, applied in order (0001 to 0021) |
+| `patches/` | every source change, applied in order (0001 to 0028) |
 | `requirements.lock` | exact Python packages in `.venv` (`uv pip freeze`, vLLM itself excluded) |
 | `SOURCES` | third-party repos to clone, each with the commit it's pinned to |
 | `local/recipe-local.patch` | local edits to the `recipe/` clone (`vllm-swift15` runs `recipe/serve/serve.sh`) |
@@ -17,6 +17,10 @@ running on two CMP 170HX cards (sm_80).
 | `optimization/ple_ssd_io.so` | native helper for PLE SSD offload (patch 0005); its source is `src/vllm/models/qwen4_exp/nvidia/ple_ssd_io.c` |
 
 Not committed, because they get rebuilt: `src/`, `.venv/`, the third-party clones and the logs.
+
+Current layout (move from `08873303` to `BASE` 487a5a42): the live tree is `src-new/` and `.venv` links to
+`.venv-new`; `src/`, `.venv-08873303` and the `*-08873303` files (`BASE-08873303`, `patches-08873303/`,
+`requirements.lock-08873303`) are the previous base, kept for rollback.
 
 ## Rebuild
 
@@ -26,7 +30,7 @@ cd ~/src/vllm
 git clone https://github.com/vllm-project/vllm src
 git -C src checkout -b local-patches "$(cat BASE)"
 for p in patches/*.patch; do git -C src apply --index "$PWD/$p"; done
-git -C src commit -qm "ai0 patches 0001-0021"
+git -C src commit -qm "ai0 patches 0001-0028"
 
 # 2. venv: precompiled CUDA extensions for BASE, then the pinned packages
 uv venv .venv -p 3.12

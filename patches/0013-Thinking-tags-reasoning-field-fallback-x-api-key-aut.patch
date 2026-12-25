@@ -1,0 +1,171 @@
+From adcc4bf079266d69e969c8bab9bb462701ab8a2e Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 13/23] Thinking tags, reasoning field fallback, x-api-key auth
+
+A1 resolve enable_thinking from inline think tags / reasoning_effort;
+A2 accept reasoning_content/thinking in history; accept x-api-key.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../serve/middleware/authenticate.py          | 15 ++--
+ vllm/renderers/chat_utils/chat_message.py     |  5 ++
+ vllm/renderers/online_renderer.py             | 86 ++++++++++++++++++-
+ 3 files changed, 99 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/entrypoints/serve/middleware/authenticate.py b/vllm/entrypoints/serve/middleware/authenticate.py
+index e105a731f0..59027b11d0 100644
+--- a/vllm/entrypoints/serve/middleware/authenticate.py
++++ b/vllm/entrypoints/serve/middleware/authenticate.py
+@@ -30,12 +30,15 @@ class AuthenticationMiddleware:
+ 
+     def verify_token(self, headers: Headers) -> bool:
+         authorization_header_value = headers.get("Authorization")
+-        if not authorization_header_value:
+-            return False
+-
+-        scheme, _, param = authorization_header_value.partition(" ")
+-        if scheme.lower() != "bearer":
+-            return False
++        if authorization_header_value:
++            scheme, _, param = authorization_header_value.partition(" ")
++            if scheme.lower() != "bearer":
++                return False
++        else:
++            # Asgard local patch: Anthropic-style clients send the key as `x-api-key`
++            param = headers.get("x-api-key")
++            if not param:
++                return False
+ 
+         param_hash = hashlib.sha256(param.encode("utf-8")).digest()
+ 
+diff --git a/vllm/renderers/chat_utils/chat_message.py b/vllm/renderers/chat_utils/chat_message.py
+index 671c2704a1..5a45edc0ca 100644
+--- a/vllm/renderers/chat_utils/chat_message.py
++++ b/vllm/renderers/chat_utils/chat_message.py
+@@ -630,6 +630,11 @@ def parse_chat_message_content(
+     role = message["role"]
+     content = message.get("content")
+     reasoning = message.get("reasoning")
++    # Asgard patch A2: fall back to the other common field names for assistant reasoning in history.
++    if reasoning is None:
++        reasoning = message.get("reasoning_content")  # type: ignore[assignment]
++    if reasoning is None and isinstance(message.get("thinking"), str):
++        reasoning = message.get("thinking")  # type: ignore[assignment]
+ 
+     if isinstance(reasoning, dict) and reasoning.get("type") == "prompt_embeds":
+         reasoning = parse_chat_message_content_parts(
+diff --git a/vllm/renderers/online_renderer.py b/vllm/renderers/online_renderer.py
+index 6a71798d1f..63ab8ffa61 100644
+--- a/vllm/renderers/online_renderer.py
++++ b/vllm/renderers/online_renderer.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import time
+ from collections.abc import Sequence
++import dataclasses
+ from dataclasses import dataclass
+ from http import HTTPStatus
+ from typing import TYPE_CHECKING, Any, TypeAlias, cast
+@@ -71,6 +72,83 @@ from vllm.utils.mistral import mt as _mt
+ 
+ logger = init_logger(__name__)
+ 
++
++_ASGARD_THINK_TAGS = (
++    "<|think_off|>",
++    "<|think_on|>",
++    "<|think_low|>",
++    "<|think_minimal|>",
++    "<|think_medium|>",
++    "<|think_high|>",
++    "<|think_xhigh|>",
++    "<|think_max|>",
++    "<|think_ultracode|>",
++    "<|think_extreme|>",
++)
++
++
++def _asgard_resolve_thinking(kwargs: dict[str, Any], messages: Any) -> dict[str, Any]:
++    """Asgard patch A1: keep the chat template and the reasoning parser in
++    agreement about thinking.
++
++    The parser only reads enable_thinking. Resolve it the way Qwen Asgard does:
++    the last inline tag in conversation order wins (<|think_off|> = off,
++    <|think_on|> = on, an effort tag keeps enable_thinking); without a tag,
++    reasoning_effort none/off means off. Tags inside user messages that only
++    wrap tool results are data. String values ("false", "0", "off", "no") are
++    normalised to a real bool. Returns `kwargs` itself when nothing changes.
++    """
++    last_tag = None
++    for msg in messages or []:
++        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
++        if role not in ("user", "system", "developer"):
++            continue
++        content = (
++            msg.get("content")
++            if isinstance(msg, dict)
++            else getattr(msg, "content", None)
++        )
++        if isinstance(content, list):
++            content = "".join(
++                str(p.get("text", ""))
++                if isinstance(p, dict)
++                else str(getattr(p, "text", ""))
++                for p in content
++            )
++        if (
++            role == "user"
++            and isinstance(content, str)
++            and content.strip().startswith("<tool_response>")
++            and content.strip().endswith("</tool_response>")
++        ):
++            continue
++        if isinstance(content, str) and "<|think_" in content:
++            for tag in _ASGARD_THINK_TAGS:
++                if tag in content:
++                    last_tag = tag
++    raw = kwargs.get("enable_thinking")
++    if raw is None:
++        explicit = None
++    elif isinstance(raw, str):
++        explicit = raw.strip().lower() not in ("", "false", "0", "off", "no", "none")
++    else:
++        explicit = bool(raw)
++    if last_tag == "<|think_off|>":
++        think = False
++    elif last_tag == "<|think_on|>":
++        think = True
++    else:
++        effort = str(kwargs.get("reasoning_effort") or "").lower()
++        think = explicit is not False and (
++            last_tag is not None or effort not in ("none", "off")
++        )
++    if think != (explicit is not False) or (
++        raw is not None and not isinstance(raw, bool)
++    ):
++        return {**kwargs, "enable_thinking": think}
++    return kwargs
++
++
+ if TYPE_CHECKING:
+     from vllm.entrypoints.mcp.tool_server import ToolServer
+ 
+@@ -255,7 +333,13 @@ class OnlineRenderer:
+     def effective_chat_params(
+         self, request: ChatCompletionRequest | ResponsesRequest
+     ) -> ChatParams:
+-        return self.renderer.resolve_chat_params(request.build_chat_params())
++        chat_params = self.renderer.resolve_chat_params(request.build_chat_params())
++        kwargs = _asgard_resolve_thinking(
++            chat_params.chat_template_kwargs, getattr(request, "messages", None)
++        )
++        if kwargs is not chat_params.chat_template_kwargs:
++            chat_params = dataclasses.replace(chat_params, chat_template_kwargs=kwargs)
++        return chat_params
+ 
+     def get_chat_response_role(
+         self,
+-- 
+2.43.0
+
