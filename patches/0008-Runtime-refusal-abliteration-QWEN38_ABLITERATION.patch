@@ -1,7 +1,7 @@
-From 13d1687faf97c5c803d78235aef94b5cb994b1c6 Mon Sep 17 00:00:00 2001
+From 975fa0631d3a35ec691c03704a111e84ca4c5b41 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 08/20] Runtime refusal abliteration (QWEN38_ABLITERATION)
+Subject: [PATCH 08/23] Runtime refusal abliteration (QWEN38_ABLITERATION)
 
 Project one direction out of every residual writer (o_proj/out_proj,
 expert sum, PLE value, embeddings, MTP embedding). Ported from
@@ -137,18 +137,18 @@ index 0000000000..27d19bff15
 +        x.sub_(torch.outer(x.reshape(-1, width) @ r, r).view(x.shape))
 +    return x
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 73a75f0d68..d76c263060 100644
+index 7526f4a173..e806eca26c 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
-@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
- from vllm.v1.kv_cache_interface import MambaSpec
- 
- from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+@@ -93,6 +93,7 @@ from ..common.hyperconnection import (
+     is_hc_sequence_parallel_enabled,
+     resolve_aux_hidden_state_source,
+ )
 +from . import abliteration
  from .hyperconnection import (
      BlockOutput,
      GatedResidual,
-@@ -360,6 +361,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -366,6 +367,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
              hc_config,
              prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
          )
@@ -161,7 +161,7 @@ index 73a75f0d68..d76c263060 100644
  
      def forward(
          self,
-@@ -413,6 +420,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -424,6 +431,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
              )
          else:
              raise ValueError("Invalid layer_type")
@@ -170,7 +170,7 @@ index 73a75f0d68..d76c263060 100644
  
          mlp_hc = self.mlp_hyper_connection
          if self.use_hc_sequence_parallel:
-@@ -434,6 +443,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -445,6 +454,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
                  mlp_out = (
                      sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                  )
@@ -183,11 +183,11 @@ index 73a75f0d68..d76c263060 100644
 +            abliteration.project_(mlp_out.shared, self._abliteration_r)
 +        else:
 +            abliteration.project_(mlp_out, self._abliteration_r)
+         if captured_aux is not None:
+             return hidden_states, mlp_out, injection, captured_aux
          return hidden_states, mlp_out, injection
- 
- 
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 7665dacce0..cb7ef94f5d 100644
+index b2b5dd5324..d237392327 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -55,6 +55,7 @@ from vllm.models.common.ops.sequence_parallel import (

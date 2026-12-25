@@ -13,3 +13,8 @@
 *.log
 __pycache__/
 **/target/
+# Live tree and venvs after the move to 487a5a42 (.venv is a symlink to .venv-new)
+/src-new/
+/.venv
+/.venv-new/
+/.venv-08873303/

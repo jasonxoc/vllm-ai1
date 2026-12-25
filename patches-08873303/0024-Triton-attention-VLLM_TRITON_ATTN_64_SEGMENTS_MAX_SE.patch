@@ -1,0 +1,59 @@
+From 083f4b9ac2ddb704a9c5ab9b7a85d77222a4f837 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Fri, 18 Dec 2026 00:56:18 +0000
+Subject: [PATCH] Triton attention: VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS
+ opt-in for 64 softmax segments
+
+The 64-segment decode split was only enabled on SM120 and CDNA3. On sm_80 one
+sequence x 8 KV heads x 16 segments is ~1 program per SM (108 SMs), each
+scanning ~9.4k tokens at 150k context. gpt-oss-120b (MXFP4, 1x A100-class
+80 GB, 2 slots) decoded 51.7 t/s at 150k with 16 segments and 91.6 with
+VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS=2; short-context decode unchanged
+(175 t/s), needle recall correct at 132k and 160k.
+---
+ vllm/envs.py                              | 6 ++++++
+ vllm/v1/attention/backends/triton_attn.py | 4 ++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 36e0f0be55..d36c8ad6c9 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -210,6 +210,7 @@ if TYPE_CHECKING:
+     VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
+     VLLM_MARLIN_REPACK_STAGED: bool = False
+     VLLM_THIN_GEMM: bool = False
++    VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS: int = -1
+     VLLM_SM80_TUNING_FILE: str | None = None
+     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
+     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
+@@ -1743,6 +1744,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     ),
+     # sm_80 thin-M BF16 GEMM for unquantized linears at M <= 32 (vllm/sm80/).
+     "VLLM_THIN_GEMM": lambda: os.environ.get("VLLM_THIN_GEMM", "0") == "1",
++    # Triton attention: decode/verify batches of up to N requests split the KV into
++    # 64 softmax segments instead of 16 (default -1: SM120/CDNA3 heuristics only).
++    "VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS": lambda: int(
++        os.environ.get("VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS", "-1")
++    ),
+     # Override for the sm_80 tuning table (vllm/sm80/tuning/<card>.toml).
+     "VLLM_SM80_TUNING_FILE": lambda: os.environ.get("VLLM_SM80_TUNING_FILE") or None,
+     # Whether to use atomicAdd reduce in gptq/awq marlin kernel.
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+index 4281ebee79..674cd096a1 100644
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -168,6 +168,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
+                 self.max_seqs_64_segments = (
+                     2 * current_platform.num_compute_units() - 1
+                 ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
++        # Opt-in for other GPUs (e.g. sm_80, where one sequence x 8 KV heads x 16
++        # segments is ~1 program per SM): batches of up to N requests use 64.
++        if envs.VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS >= 0:
++            self.max_seqs_64_segments = envs.VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS
+         headdim_padded = next_power_of_2(self.headdim)
+         max_query_len_3d = 1
+         speculative_config = vllm_config.speculative_config
+-- 
+2.43.0
+

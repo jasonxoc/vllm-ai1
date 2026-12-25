@@ -1,0 +1,36 @@
+From 585baff834928a2bbcbbc97ae7360176fa8df209 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Fri, 13 Nov 2026 07:23:18 +0000
+Subject: [PATCH 17/23] Mistral parser: silence Pydantic serializer warnings on
+ the grammar dump
+
+Building the tool-call grammar dumps the request's messages and tools. By
+then the chat renderer has turned assistant tool-call arguments into dicts
+and tool_calls into lists, which no longer match the request schema, so
+Pydantic warns once per message-union member for every assistant message
+in the history: hundreds of journal lines per request in agent sessions.
+The dumped data is unchanged; pass warnings=False.
+---
+ vllm/parser/mistral.py | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/vllm/parser/mistral.py b/vllm/parser/mistral.py
+index ac6edaa524..9fa6fac555 100644
+--- a/vllm/parser/mistral.py
++++ b/vllm/parser/mistral.py
+@@ -451,6 +451,12 @@ class MistralParser(ParserEngine):
+                 **request.model_dump(
+                     include={"tools", "tool_choice", "parallel_tool_calls"},
+                     exclude_none=True,
++                    # By now the chat renderer has turned assistant tool-call
++                    # arguments into dicts and tool_calls into lists, which no
++                    # longer match the request schema. Pydantic dumps them
++                    # unchanged but warns once per message-union member, for
++                    # every assistant message in the history.
++                    warnings=False,
+                 ),
+                 response_format=response_format,
+             )
+-- 
+2.43.0
+

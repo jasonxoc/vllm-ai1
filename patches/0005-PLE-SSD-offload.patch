@@ -1,7 +1,7 @@
-From 3bf6ac8089421ba389bc51f74d005085bc842806 Mon Sep 17 00:00:00 2001
+From 2764042ea3d0f6220d1a6d316cf82064e3ed2e15 Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 05/20] PLE SSD offload
+Subject: [PATCH 05/23] PLE SSD offload
 
 Serve the PLE table from NVMe (ple_ssd_offload in additional_config):
 PLESSDTable with optional native AIO helper (ple_ssd_io.c), prompt
@@ -363,7 +363,7 @@ index 5c9fab0783..2b5f4e8af1 100644
      embedding = _make_test_ple_embedding(tp_start=4, tp_end=8)
      destination = torch.ones(4, 2)
 diff --git a/tests/v1/cudagraph/test_breakable_cudagraph.py b/tests/v1/cudagraph/test_breakable_cudagraph.py
-index 8f8e0433e0..dd6d7e1cd4 100644
+index ece1789dd0..222fe41a0e 100644
 --- a/tests/v1/cudagraph/test_breakable_cudagraph.py
 +++ b/tests/v1/cudagraph/test_breakable_cudagraph.py
 @@ -470,17 +470,25 @@ def test_capture_replay_matches_eager_simple(cuda_capture_stream):
@@ -413,7 +413,7 @@ index 8f8e0433e0..dd6d7e1cd4 100644
          attention_like(x)  # eager: x *= 2 (on x == 0, no-op)
          x.add_(1.0)  # recorded
 diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
-index d3901a07c0..8deeb0383e 100644
+index 9cc8a8ded9..71aab4239e 100644
 --- a/vllm/compilation/breakable_cudagraph.py
 +++ b/vllm/compilation/breakable_cudagraph.py
 @@ -72,7 +72,7 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
@@ -1439,7 +1439,7 @@ index 0000000000..75c5ea3abf
 +  return error;
 +}
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index 7a5f6763fc..d827a44eeb 100644
+index cc019cdc90..725794a3db 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -14,6 +14,7 @@ import torch.nn as nn
@@ -1450,7 +1450,7 @@ index 7a5f6763fc..d827a44eeb 100644
      BreakableCUDAGraphWrapper,
      is_breakable_cudagraph_enabled,
  )
-@@ -197,7 +198,9 @@ class CudaGraphManager:
+@@ -215,7 +216,9 @@ class CudaGraphManager:
          # dispatch() is a plain dict lookup instead of a per-call bisect.
          self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
  
@@ -1461,7 +1461,7 @@ index 7a5f6763fc..d827a44eeb 100644
          self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
          # The stream of the last capture; graphs replayed inside these ones (in
          # their eager breaks) can capture on it to share the pool's free blocks.
-@@ -528,25 +531,35 @@ class CudaGraphManager:
+@@ -546,25 +549,35 @@ class CudaGraphManager:
                          assert desc not in self.graphs, (
                              f"Graph already captured for {desc}"
                          )

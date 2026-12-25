@@ -1,0 +1,141 @@
+From 455116c546872305be7ef41280ad09c83538d9f5 Mon Sep 17 00:00:00 2001
+From: Jason Cox <jasonxoc@gmail.com>
+Date: Thu, 12 Nov 2026 01:02:31 +0000
+Subject: [PATCH 12/23] PP align-skew probe (VLLM_PP_SKEW_PROBE)
+
+Diagnostic-only per-rank step/row logging in the MRV2 runner (C4).
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vllm/v1/worker/gpu/model_runner.py | 84 ++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index d7a38325d7..77646493fc 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
+ 
+ import functools
+ import gc
++import os as _c4_os  # Asgard patch C4
+ import time
+ from collections.abc import Callable, Generator, Iterable
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+@@ -172,6 +173,9 @@ from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
+ from vllm.v1.worker.gpu.model_states import init_model_state
+ from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
+ from vllm.v1.worker.gpu.pp_utils import PPHandler
++from vllm.v1.worker.gpu.pp_utils import (  # Asgard patch C4
++    compute_need_sampled_mask as _c4_need_sampled_mask,
++)
+ from vllm.v1.worker.gpu.sample.batch_shard import (
+     BatchSharder,
+     all_to_all_vocab_shards,
+@@ -223,6 +227,9 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ 
+ logger = init_logger(__name__)
+ 
++# Asgard patch C4: PP align-skew probe (diagnostic only).
++_C4_PROBE = _c4_os.environ.get("VLLM_PP_SKEW_PROBE", "0") == "1"
++
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+@@ -1390,9 +1397,84 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             for mm_hash in scheduler_output.free_encoder_mm_hashes:
+                 self.encoder_cache.free_encoder_cache(mm_hash)
+ 
++    def _c4_probe_state(self) -> dict:
++        # Asgard patch C4: per-rank probe state (engine-step counter, per-step rows).
++        st = getattr(self, "_c4_state", None)
++        if st is None:
++            st = self._c4_state = {
++                "step": 0,
++                "hist": {},
++                "last_adv": np.full(self.max_num_reqs, -1, dtype=np.int64),
++                "consumed": 0,
++                "skewed": 0,
++                "warned": 0,
++                "t_log": time.monotonic(),
++                "pp": int(len(self.pp_handler.queue)) if self.pp_handler else 0,
++            }
++        return st
++
++    def _c4_on_consume(self) -> None:
++        # Asgard patch C4: runs where execute_model pops the entry of step S - pp_size.
++        st = self._c4_probe_state()
++        st["step"] += 1
++        consumed_step = st["step"] - st["pp"]
++        hist = st["hist"]
++        rec = hist.pop(consumed_step, None)
++        for old in [k for k in hist if k < consumed_step]:
++            del hist[old]
++        if rec is not None:
++            idx_np, gen_np, need_np = rec
++            alive = need_np & (self.pp_handler.req_idx_gen_np[idx_np] == gen_np)
++            rows = idx_np[alive]
++            if rows.size:
++                st["consumed"] += int(rows.size)
++                later = st["last_adv"][rows] > consumed_step
++                n_skew = int(later.sum())
++                if n_skew:
++                    st["skewed"] += n_skew
++                    if st["skewed"] > st["warned"] * 2:
++                        st["warned"] = st["skewed"]
++                        logger.warning(
++                            "Asgard C4 PP skew probe: consumed step %d, req slot %d was "
++                            "scheduled again at step %d before its deferred align "
++                            "postprocess (skewed rows so far: %d)",
++                            consumed_step,
++                            int(rows[later][0]),
++                            int(st["last_adv"][rows[later][0]]),
++                            st["skewed"],
++                        )
++        now = time.monotonic()
++        if now - st["t_log"] >= 60.0:
++            st["t_log"] = now
++            logger.info(
++                "Asgard C4 PP skew probe: consumed=%d skewed=%d (pp=%d, step=%d)",
++                st["consumed"],
++                st["skewed"],
++                st["pp"],
++                st["step"],
++            )
++
++    def _c4_on_receive(self, input_batch: InputBatch) -> None:
++        # Asgard patch C4: sample_tokens of step S on a non-last rank (+qlen to the mirror).
++        st = self._c4_probe_state()
++        step = st["step"]
++        idx_np = np.asarray(input_batch.idx_mapping_np[: input_batch.num_reqs]).astype(
++            np.int64
++        )
++        st["last_adv"][idx_np] = step
++        need = _c4_need_sampled_mask(input_batch)
++        if need is not None:
++            st["hist"][step] = (
++                idx_np,
++                self.pp_handler.req_idx_gen_np[idx_np].copy(),
++                np.asarray(need, dtype=bool)[: idx_np.size].copy(),
++            )
++
+     def update_pp_decode_requests(self, has_forward: bool = True):
+         # For non-last PP ranks, update decode requests with sampler output from
+         # the prior step in which they were scheduled (pp_size steps ago).
++        if _C4_PROBE and self.pp_handler is not None and not self.is_last_pp_rank:
++            self._c4_on_consume()  # Asgard patch C4
+         if self.pp_handler is not None:
+             outputs = self.pp_handler.get_prev_sampled_outputs(has_forward)
+             if outputs is not None:
+@@ -2443,6 +2525,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             all_decode_next = self.pp_handler.receive(
+                 input_batch, recv_drafts=num_spec_tokens > 0
+             )
++            if _C4_PROBE:
++                self._c4_on_receive(input_batch)  # Asgard patch C4
+             # Optimistically update num_computed_tokens for entire batch here.
+             # Will be adjusted for rejections if necessary in update_requests.
+             self.postprocess_num_computed_tokens(input_batch)
+-- 
+2.43.0
+

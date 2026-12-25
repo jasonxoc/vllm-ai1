@@ -1,7 +1,7 @@
-From c13bc9808625c94fac9f474e8c7242af027a7777 Mon Sep 17 00:00:00 2001
+From 40892821ed2e10d028ecedb57f09a4023853573b Mon Sep 17 00:00:00 2001
 From: Jason Cox <jasonxoc@gmail.com>
 Date: Thu, 12 Nov 2026 01:02:31 +0000
-Subject: [PATCH 03/20] Skip weights of other pipeline stages before reading
+Subject: [PATCH 03/23] Skip weights of other pipeline stages before reading
  them
 
 Compute the local layer range from get_pp_indices (honours
@@ -127,7 +127,7 @@ index 04d940386c..020817f4db 100644
          loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
  
 diff --git a/vllm/model_executor/model_loader/ep_weight_filter.py b/vllm/model_executor/model_loader/ep_weight_filter.py
-index c83d21d62e..1ef3ed148f 100644
+index 94a83e71e8..01596fae93 100644
 --- a/vllm/model_executor/model_loader/ep_weight_filter.py
 +++ b/vllm/model_executor/model_loader/ep_weight_filter.py
 @@ -9,6 +9,7 @@ majority of storage I/O for MoE models (experts typically account for
@@ -151,7 +151,7 @@ index c83d21d62e..1ef3ed148f 100644
  
  def parse_expert_id(weight_name: str) -> int | None:
      """Return the expert id embedded in *weight_name*, or `None` if it is
-@@ -99,12 +106,63 @@ def compute_eplb_local_expert_ids(
+@@ -101,12 +108,63 @@ def compute_eplb_local_expert_ids(
      return {initial_map[p] for p in local_physical}
  
  
@@ -218,10 +218,10 @@ index c83d21d62e..1ef3ed148f 100644
          return False
      eid = parse_expert_id(weight_name)
 diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
-index b6ac788efc..dade8fe629 100644
+index 8048186a8b..4a48c965d0 100644
 --- a/vllm/model_executor/model_loader/weight_utils.py
 +++ b/vllm/model_executor/model_loader/weight_utils.py
-@@ -1108,6 +1108,7 @@ def safetensors_weights_iterator(
+@@ -1112,6 +1112,7 @@ def safetensors_weights_iterator(
      use_tqdm_on_load: bool,
      safetensors_load_strategy: str | None = None,
      local_expert_ids: set[int] | None = None,
@@ -229,7 +229,7 @@ index b6ac788efc..dade8fe629 100644
      *,
      safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
      safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
-@@ -1203,7 +1204,7 @@ def safetensors_weights_iterator(
+@@ -1207,7 +1208,7 @@ def safetensors_weights_iterator(
              with open(st_file, "rb") as f:
                  state_dict = load(f.read())
              for name, param in state_dict.items():
@@ -238,7 +238,7 @@ index b6ac788efc..dade8fe629 100644
                      yield name, param
          elif safetensors_load_strategy == "torchao":
              # we can't load flattened torchao tensor subclasses directly into the model
-@@ -1220,7 +1221,7 @@ def safetensors_weights_iterator(
+@@ -1224,7 +1225,7 @@ def safetensors_weights_iterator(
              with safe_open(st_file, framework="pt") as f:
                  state_dict = {}
                  for name in f.keys():  # noqa: SIM118
@@ -247,7 +247,7 @@ index b6ac788efc..dade8fe629 100644
                          continue
                      state_dict[name] = f.get_tensor(name)
  
-@@ -1238,7 +1239,7 @@ def safetensors_weights_iterator(
+@@ -1242,7 +1243,7 @@ def safetensors_weights_iterator(
          else:
              with safe_open(st_file, framework="pt") as f:
                  for name in f.keys():  # noqa: SIM118

@@ -1,0 +1,1038 @@
+From 6f7362b5239472889830515e4f83c156d091030e Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Wed, 23 Dec 2026 22:42:49 +0000
+Subject: [PATCH] sm80 indexer: Triton MQA-logits kernels for Mistral5
+ (NemoChonk), BF16 indexer cache write/gather fixes
+
+---
+ benchmarks/kernels/bench_sm80_indexer.py      |  58 +++
+ .../attention/test_sm80_indexer_triton.py     | 470 ++++++++++++++++++
+ .../layers/sparse_attn_indexer.py             |  45 +-
+ vllm/utils/deep_gemm.py                       |  10 +
+ vllm/utils/sm80_indexer.py                    |  27 +
+ vllm/utils/sm80_indexer_triton.py             | 283 +++++++++++
+ vllm/v1/attention/backends/mla/indexer.py     |   6 +
+ 7 files changed, 891 insertions(+), 8 deletions(-)
+ create mode 100644 benchmarks/kernels/bench_sm80_indexer.py
+ create mode 100644 tests/kernels/attention/test_sm80_indexer_triton.py
+ create mode 100644 vllm/utils/sm80_indexer_triton.py
+
+diff --git a/benchmarks/kernels/bench_sm80_indexer.py b/benchmarks/kernels/bench_sm80_indexer.py
+new file mode 100644
+index 0000000000..c565b8e824
+--- /dev/null
++++ b/benchmarks/kernels/bench_sm80_indexer.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Microbench the SM80 indexer paged MQA logits (decode) at one context length.
++
++  CUDA_VISIBLE_DEVICES=2 python benchmarks/kernels/bench_sm80_indexer.py --impl torch --len 150000
++"""
++import argparse
++import os
++import sys
++
++import torch
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tests", "kernels", "attention"))
++from test_sm80_indexer_triton import make_paged_case  # noqa: E402
++
++
++def get_impl(name: str):
++    if name == "torch":
++        from vllm.utils.sm80_indexer import paged_mqa_logits
++
++        return lambda c: paged_mqa_logits((c["q"], None), c["kv_cache"], c["weights"], c["context_lens"],
++                                          c["block_tables"], None, c["max_model_len"])
++    from vllm.utils.sm80_indexer_triton import paged_mqa_logits_triton
++
++    return lambda c: paged_mqa_logits_triton(c["q"], c["kv_cache"], c["weights"], c["context_lens"],
++                                             c["block_tables"], c["max_model_len"])
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("--impl", choices=["torch", "triton"], default="torch")
++    p.add_argument("--len", type=int, default=150000)
++    p.add_argument("--next-n", type=int, default=4)
++    p.add_argument("--batch", type=int, default=1)
++    p.add_argument("--block-size", type=int, default=704)
++    p.add_argument("--iters", type=int, default=50)
++    p.add_argument("--warmup", type=int, default=10)
++    a = p.parse_args()
++    case = make_paged_case(a.batch, a.next_n, [a.len] * a.batch, block_size=a.block_size)
++    fn = get_impl(a.impl)
++    for _ in range(a.warmup):
++        fn(case)
++    torch.cuda.synchronize()
++    times = []
++    for _ in range(a.iters):
++        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++        s.record()
++        fn(case)
++        e.record()
++        e.synchronize()
++        times.append(s.elapsed_time(e))
++    times.sort()
++    print(f"impl={a.impl} len={a.len} block_size={a.block_size} next_n={a.next_n} batch={a.batch} "
++          f"median_ms={times[len(times) // 2]:.3f} min_ms={times[0]:.3f}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/kernels/attention/test_sm80_indexer_triton.py b/tests/kernels/attention/test_sm80_indexer_triton.py
+new file mode 100644
+index 0000000000..17e1e979f7
+--- /dev/null
++++ b/tests/kernels/attention/test_sm80_indexer_triton.py
+@@ -0,0 +1,470 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM80 sparse-attention indexer: Triton MQA-logits kernels vs the PyTorch reference
++(vllm/utils/sm80_indexer.py).  H = 4 heads, D = 128, BF16 paged cache rows of 132."""
++import pytest
++import torch
++
++from vllm.utils import sm80_indexer
++
++H, D, ROW = 4, 128, 132
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
++
++
++def make_paged_case(batch: int, next_n: int, lens: list[int], block_size: int = 704,
++                    max_model_len: int = 262144, seed: int = 0) -> dict:
++    """Request b has lens[b] keys; its MTP row k sees lens[b] - next_n + 1 + k (>= 0)."""
++    assert len(lens) == batch
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    dev = "cuda"
++    nblk = [(L + block_size - 1) // block_size for L in lens]
++    max_blocks = max(1, max(nblk))
++    num_blocks = sum(nblk) + 3  # spare blocks hold junk nobody may read
++    kv_cache = torch.randn((num_blocks, block_size, ROW), generator=g, device=dev).to(torch.bfloat16)
++    kv_cache[..., D:] = torch.randn((num_blocks, block_size, ROW - D), generator=g,
++                                    device=dev).to(torch.bfloat16) * 100
++    perm = torch.randperm(num_blocks, generator=g, device=dev).to(torch.int32)
++    block_tables = torch.full((batch, max_blocks), -1, dtype=torch.int32, device=dev)
++    o = 0
++    for b, n in enumerate(nblk):
++        block_tables[b, :n] = perm[o:o + n]
++        o += n
++    q = (torch.randn((batch, next_n, H, D), generator=g, device=dev) * 0.1).to(torch.bfloat16)
++    weights = torch.randn((batch * next_n, H), generator=g, device=dev)
++    k = torch.arange(next_n, dtype=torch.int32, device=dev)
++    L = torch.tensor(lens, dtype=torch.int32, device=dev)
++    context_lens = (L[:, None] - next_n + 1 + k[None]).clamp(min=0).to(torch.int32).contiguous()
++    return dict(q=q, kv_cache=kv_cache, weights=weights, context_lens=context_lens,
++                block_tables=block_tables, max_model_len=max_model_len)
++
++
++def make_ragged_case(M: int, N: int, seed: int = 0) -> dict:
++    """M query rows at the end of an N-key prompt, causal: row m sees keys [0, N - M + 1 + m)."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    dev = "cuda"
++    q = (torch.randn((M, H, D), generator=g, device=dev) * 0.1).to(torch.bfloat16)
++    k = torch.randn((N, D), generator=g, device=dev).to(torch.bfloat16)
++    weights = torch.randn((M, H), generator=g, device=dev)
++    ks = torch.zeros(M, dtype=torch.int32, device=dev)
++    ke = (N - M + 1 + torch.arange(M, device=dev)).clamp(min=0, max=N).to(torch.int32)
++    return dict(q=q, k=k, weights=weights, ks=ks, ke=ke, max_seqlen_k=int(ke.max()))
++
++
++def row_lens(case: dict) -> torch.Tensor:
++    return case["context_lens"].reshape(-1)
++
++
++def ref_paged(case: dict) -> torch.Tensor:
++    return sm80_indexer.paged_mqa_logits((case["q"], None), case["kv_cache"], case["weights"],
++                                         case["context_lens"], case["block_tables"], None,
++                                         case["max_model_len"])
++
++
++def test_reference_runs():
++    case = make_paged_case(1, 4, [150000])
++    out = ref_paged(case)
++    assert out.shape == (4, 262144)
++    for r, L in enumerate(row_lens(case).tolist()):
++        assert torch.isfinite(out[r, :L]).all()
++    rc = make_ragged_case(16, 1000)
++    out = sm80_indexer.mqa_logits((rc["q"], None), (rc["k"], None), rc["weights"], rc["ks"], rc["ke"],
++                                  rc["max_seqlen_k"])
++    assert out.shape == (16, rc["max_seqlen_k"])
++    assert torch.isfinite(out).all()
++
++
++# ---- Task 2: Triton paged decode kernel ----
++
++def tri_paged(case: dict) -> torch.Tensor:
++    from vllm.utils.sm80_indexer_triton import paged_mqa_logits_triton
++
++    return paged_mqa_logits_triton(case["q"], case["kv_cache"], case["weights"], case["context_lens"],
++                                   case["block_tables"], case["max_model_len"])
++
++
++def assert_valid_close(out: torch.Tensor, ref: torch.Tensor, lens: torch.Tensor):
++    assert out.shape == ref.shape and out.dtype == torch.float32
++    for r, L in enumerate(lens.tolist()):
++        torch.testing.assert_close(out[r, :L], ref[r, :L], rtol=2e-3, atol=2e-3)
++
++
++@pytest.mark.parametrize("block_size", [704, 64])
++def test_single_request_150k(block_size):
++    case = make_paged_case(1, 4, [150000], block_size=block_size)
++    assert_valid_close(tri_paged(case), ref_paged(case), row_lens(case))
++
++
++@pytest.mark.parametrize("block_size", [704, 64, 100])
++def test_partial_tiles_and_zero_length(block_size):
++    lens = [0, 1, 63, 65, 704, 705]
++    case = make_paged_case(len(lens), 1, lens, block_size=block_size)
++    out = tri_paged(case)
++    torch.cuda.synchronize()
++    assert_valid_close(out, ref_paged(case), row_lens(case))
++
++
++@pytest.mark.parametrize("L", [5000, 150001])
++def test_mtp_per_row_lengths(L):
++    case = make_paged_case(2, 4, [L, L // 3])
++    assert case["context_lens"][0].tolist() == [L - 3, L - 2, L - 1, L]
++    assert_valid_close(tri_paged(case), ref_paged(case), row_lens(case))
++
++
++def test_flat_context_lens():
++    case = make_paged_case(3, 1, [1000, 77, 150000])
++    case["context_lens"] = case["context_lens"].reshape(-1).contiguous()
++    assert case["context_lens"].dim() == 1
++    assert_valid_close(tri_paged(case), ref_paged(case), case["context_lens"])
++
++
++def test_varlen_q_rows():
++    case = make_paged_case(3, 1, [1000, 77, 5000])
++    case["q"] = case["q"][:, 0].contiguous()  # [R, H, D]
++    assert_valid_close(tri_paged(case), ref_paged(case), row_lens(case))
++
++
++@pytest.mark.parametrize("block_size", [704, 64])
++def test_mixed_batch(block_size):
++    case = make_paged_case(4, 4, [150000, 300, 2000, 17], block_size=block_size)
++    assert_valid_close(tri_paged(case), ref_paged(case), row_lens(case))
++
++
++def test_topk_set_agreement():
++    case = make_paged_case(1, 4, [150000])
++    out, ref = tri_paged(case), ref_paged(case)
++    for r, L in enumerate(row_lens(case).tolist()):
++        a = set(torch.topk(out[r, :L], 2048).indices.tolist())
++        b = set(torch.topk(ref[r, :L], 2048).indices.tolist())
++        assert len(a & b) / 2048 >= 0.995
++
++
++def test_ignores_scale_tail():
++    case = make_paged_case(2, 4, [3000, 800])
++    case["kv_cache"][..., D:] = 0
++    a = tri_paged(case).clone()
++    case["kv_cache"][..., D:] = 1e4
++    b = tri_paged(case)
++    for r, L in enumerate(row_lens(case).tolist()):
++        assert torch.equal(a[r, :L], b[r, :L])
++
++
++# ---- Task 3: deep_gemm dispatch on sm_80 ----
++
++def dispatch_paged(case: dict, kv_cache: torch.Tensor | None = None) -> torch.Tensor:
++    from vllm.utils import deep_gemm
++
++    kv = case["kv_cache"] if kv_cache is None else kv_cache
++    schedule = deep_gemm.get_paged_mqa_logits_metadata(case["context_lens"], kv.shape[1], 108)
++    return deep_gemm.fp8_fp4_paged_mqa_logits((case["q"], None), kv, case["weights"], case["context_lens"],
++                                              case["block_tables"], schedule, case["max_model_len"])
++
++
++def _no_reference(*a, **k):
++    raise AssertionError("PyTorch reference called")
++
++
++def test_dispatch_uses_triton(monkeypatch):
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    case = make_paged_case(4, 4, [150000, 300, 2000, 17], block_size=64)
++    ref = ref_paged(case)
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", _no_reference)
++    assert sm80_indexer.use_triton(case["kv_cache"])
++    assert_valid_close(dispatch_paged(case), ref, row_lens(case))
++    # the engine passes the 4D [num_blocks, block_size, 1, 132] view
++    assert_valid_close(dispatch_paged(case, case["kv_cache"].unsqueeze(-2)), ref, row_lens(case))
++
++
++def test_graph_replay_longer_lengths(monkeypatch):
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    case = make_paged_case(1, 4, [150000], block_size=64)
++    ref = ref_paged(case)
++    long_lens = case["context_lens"].clone()
++    case["context_lens"].copy_(make_paged_case(1, 4, [1000], block_size=64)["context_lens"])
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", _no_reference)
++    dispatch_paged(case)  # warm up / compile outside capture
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        out = dispatch_paged(case)
++    case["context_lens"].copy_(long_lens)
++    g.replay()
++    torch.cuda.synchronize()
++    assert_valid_close(out, ref, long_lens.reshape(-1))
++
++
++def test_env_escape_hatch(monkeypatch):
++    case = make_paged_case(2, 4, [3000, 800])
++    ref = ref_paged(case)
++    calls = []
++    orig = sm80_indexer.paged_mqa_logits
++
++    def counted(*a, **k):
++        calls.append(1)
++        return orig(*a, **k)
++
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", counted)
++    monkeypatch.setenv("VLLM_SM80_INDEXER_TORCH", "1")
++    assert not sm80_indexer.use_triton(case["kv_cache"])
++    out = dispatch_paged(case)
++    assert calls == [1]
++    assert_valid_close(out, ref, row_lens(case))
++
++
++def test_use_triton_shapes(monkeypatch):
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    bf = torch.bfloat16
++    assert sm80_indexer.use_triton(torch.empty(2, 64, 132, dtype=bf, device="cuda"))
++    assert sm80_indexer.use_triton(torch.empty(10, 128, dtype=bf, device="cuda"))
++    assert not sm80_indexer.use_triton(torch.empty(2, 64, 132, dtype=torch.uint8, device="cuda"))
++    assert not sm80_indexer.use_triton(torch.empty(2, 64, 136, dtype=bf, device="cuda"))
++
++
++# ---- Task 4: Triton ragged prefill kernel ----
++
++def ref_ragged(rc: dict, k_scales=None) -> torch.Tensor:
++    return sm80_indexer.mqa_logits((rc["q"], None), (rc["k"], k_scales), rc["weights"], rc["ks"], rc["ke"],
++                                   rc["max_seqlen_k"])
++
++
++def tri_ragged(rc: dict, k_scales=None) -> torch.Tensor:
++    from vllm.utils.sm80_indexer_triton import mqa_logits_triton
++
++    return mqa_logits_triton(rc["q"], rc["k"], k_scales, rc["weights"], rc["ks"], rc["ke"], rc["max_seqlen_k"])
++
++
++def assert_ragged_close(out, ref, rc):
++    assert out.shape == ref.shape and out.dtype == torch.float32
++    n = (rc["ke"] - rc["ks"]).tolist()
++    for m in range(out.shape[0]):
++        torch.testing.assert_close(out[m, :n[m]], ref[m, :n[m]], rtol=2e-3, atol=2e-3)
++
++
++def test_prefill_chunk_150k():
++    rc = make_ragged_case(2048, 150000)
++    out = tri_ragged(rc)
++    ref = ref_ragged(rc)
++    n = (rc["ke"] - rc["ks"])
++    # compare a spread of rows (all 2048 rows x 150k columns is slow on the host loop)
++    for m in list(range(0, 2048, 97)) + [2047]:
++        torch.testing.assert_close(out[m, :n[m]], ref[m, :n[m]], rtol=2e-3, atol=2e-3)
++
++
++def test_prefill_ragged_two_requests():
++    # two requests in one chunk: rows 0..9 see keys [0, 100+m), rows 10..19 see [500, 500+m+1)
++    rc = make_ragged_case(20, 1000)
++    m = torch.arange(20, device="cuda", dtype=torch.int32)
++    rc["ks"] = torch.where(m < 10, 0, 500).to(torch.int32)
++    rc["ke"] = torch.where(m < 10, 100 + m, 500 + (m - 10) + 1).to(torch.int32)
++    rc["max_seqlen_k"] = 110
++    assert_ragged_close(tri_ragged(rc), ref_ragged(rc), rc)
++
++
++def test_prefill_small_and_scaled():
++    rc = make_ragged_case(5, 7)
++    scales = torch.rand(7, device="cuda") + 0.5
++    assert_ragged_close(tri_ragged(rc, scales), ref_ragged(rc, scales), rc)
++
++
++def test_prefill_peak_memory():
++    rc = make_ragged_case(2048, 150000)
++    tri_ragged(rc)  # compile
++    torch.cuda.synchronize()
++    torch.cuda.reset_peak_memory_stats()
++    base = torch.cuda.memory_allocated()
++    out = tri_ragged(rc)
++    torch.cuda.synchronize()
++    growth = torch.cuda.max_memory_allocated() - base
++    assert growth <= out.numel() * out.element_size() + 64 * 2**20
++
++
++def test_prefill_dispatch_uses_triton(monkeypatch):
++    from vllm.utils import deep_gemm
++
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    rc = make_ragged_case(64, 3000)
++    ref = ref_ragged(rc)
++    monkeypatch.setattr(sm80_indexer, "mqa_logits", _no_reference)
++    out = deep_gemm.fp8_fp4_mqa_logits((rc["q"], None), (rc["k"], None), rc["weights"], rc["ks"], rc["ke"],
++                                       rc["max_seqlen_k"])
++    assert_ragged_close(out, ref, rc)
++
++
++def test_cache_row_128(monkeypatch):
++    """Mistral5's BF16 indexer cache row is head_dim wide (indexer_cache_row), no scale tail."""
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    case = make_paged_case(2, 4, [5000, 300], block_size=64)
++    case["kv_cache"] = case["kv_cache"][..., :D].contiguous()
++    ref = ref_paged(case)
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", _no_reference)
++    assert_valid_close(dispatch_paged(case, case["kv_cache"].unsqueeze(-2)), ref, row_lens(case))
++
++
++# ---- prefill K gather from a BF16 indexer cache ----
++
++@pytest.mark.parametrize("width", [128, 132])
++def test_bf16_prefill_gather(width):
++    """cp_gather_indexer_k_quant_cache copies the FP8 byte layout (values, then a 4-byte scale per
++    token) and garbles a BF16 cache; gather_bf16_k must return the real keys and unit scales."""
++    lens = [1000, 0, 77, 2000]
++    case = make_paged_case(len(lens), 1, lens, block_size=64)
++    kv = case["kv_cache"][..., :width].contiguous()
++    cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int32, device="cuda")
++    T = int(cu[-1]) + 5  # allocation upper bound, as the engine passes
++    dst_k = torch.full((T, D), 7.0, dtype=torch.bfloat16, device="cuda")
++    dst_s = torch.zeros((T, 4), dtype=torch.uint8, device="cuda")
++    sm80_indexer.gather_bf16_k(kv, dst_k, dst_s, case["block_tables"], cu)
++    bt = case["block_tables"].long()
++    for b, L in enumerate(lens):
++        pos = torch.arange(L, device="cuda")
++        want = kv[bt[b, pos // 64], pos % 64, :D]
++        assert torch.equal(dst_k[int(cu[b]):int(cu[b]) + L], want)
++    assert torch.equal(dst_s[: int(cu[-1])].view(torch.float32), torch.ones(int(cu[-1]), 1, device="cuda"))
++
++
++# ---- indexer K insert into a BF16 cache ----
++
++@pytest.mark.parametrize("width", [128, 132])
++def test_bf16_indexer_insert(width):
++    """ops.indexer_k_quant_and_cache always writes the FP8 layout; a BF16 cache needs the key
++    itself at its slot (slot = block * block_size + offset; slot < 0 is padding, skipped)."""
++    from vllm.utils.sm80_indexer_triton import insert_k_bf16
++
++    nb, bs = 6, 64
++    cache = torch.zeros((nb, bs, width), dtype=torch.bfloat16, device="cuda")
++    k = torch.randn((9, D), device="cuda").to(torch.bfloat16)
++    slots = torch.tensor([0, 63, 64, 200, -1, 383, 5, -1, 130], dtype=torch.int64, device="cuda")
++    insert_k_bf16(k, cache, slots)
++    flat = cache.view(nb * bs, width)
++    for t, s in enumerate(slots.tolist()):
++        if s >= 0:
++            assert torch.equal(flat[s, :D], k[t])
++    written = torch.zeros(nb * bs, dtype=torch.bool, device="cuda")
++    written[slots[slots >= 0]] = True
++    assert not flat[~written].any()
++    if width > D:
++        assert not flat[:, D:].any()
++
++
++def test_bf16_insert_then_paged_logits(monkeypatch):
++    """Round trip: keys inserted by slot are what the paged kernel scores."""
++    from vllm.utils.sm80_indexer_triton import insert_k_bf16
++
++    case = make_paged_case(1, 1, [3000], block_size=64)
++    keys = torch.randn((3000, D), device="cuda").to(torch.bfloat16)
++    bt = case["block_tables"][0].long()
++    pos = torch.arange(3000, device="cuda")
++    slots = bt[pos // 64] * 64 + pos % 64
++    insert_k_bf16(keys, case["kv_cache"], slots)
++    q, w = case["q"][0, 0].float(), case["weights"][0]
++    want = (torch.relu(q @ keys.float().T) * w[:, None]).sum(0)
++    torch.testing.assert_close(tri_paged(case)[0, :3000], want, rtol=2e-3, atol=2e-3)
++
++
++# ---- final review: native next_n decode on sm_80, flattened shape, gather memory ----
++
++def test_native_decode_on_sm80():
++    """MTP k=3 must reach the kernel as [B, 4] rows (one key read per request), not flattened
++    to [B * 4, 1] rows that re-read each request's keys 4x."""
++    from vllm.v1.attention.backends.mla.indexer import _supports_native_decode
++
++    assert sm80_indexer.sm80_fallback()
++    for next_n in (1, 2, 3, 4, 8):
++        assert _supports_native_decode(next_n), next_n
++
++
++@pytest.mark.parametrize("next_n", [3, 8])
++def test_next_n_row_groups(next_n):
++    """next_n * H > 16 rows split into several 16-row dots instead of asserting."""
++    case = make_paged_case(3, next_n, [5000, 300, 0], block_size=64)
++    assert_valid_close(tri_paged(case), ref_paged(case), row_lens(case))
++
++
++def _flatten(case: dict, pad_rows: int) -> dict:
++    """The flattened decode layout: every MTP row its own request with lens (R, 1), the
++    request's block-table row repeated, and graph-padding rows with length 0 and table row 0."""
++    B, nn = case["q"].shape[:2]
++    R = B * nn + pad_rows
++    q = torch.zeros((R, 1, H, D), dtype=torch.bfloat16, device="cuda")
++    q[: B * nn, 0] = case["q"].reshape(B * nn, H, D)
++    w = torch.zeros((R, H), device="cuda")
++    w[: B * nn] = case["weights"]
++    lens = torch.zeros((R, 1), dtype=torch.int32, device="cuda")
++    lens[: B * nn, 0] = case["context_lens"].reshape(-1)
++    bt = torch.full((R, case["block_tables"].shape[1]), 7, dtype=torch.int32, device="cuda")
++    bt[: B * nn] = case["block_tables"].repeat_interleave(nn, dim=0)
++    bt[B * nn:, 0] = 0
++    return dict(case, q=q, weights=w, context_lens=lens, block_tables=bt)
++
++
++def test_graph_replay_flattened(monkeypatch):
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    case = make_paged_case(2, 4, [150000, 2000], block_size=64)
++    ref = ref_paged(case)
++    flat = _flatten(case, pad_rows=4)
++    long_lens = flat["context_lens"].clone()
++    flat["context_lens"][: 8].fill_(3)
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", _no_reference)
++    dispatch_paged(flat)
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        out = dispatch_paged(flat)
++    flat["context_lens"].copy_(long_lens)
++    out[8:].fill_(-123.0)
++    g.replay()
++    torch.cuda.synchronize()
++    assert_valid_close(out[:8], ref, row_lens(case))
++    assert (out[8:] == -123.0).all()  # padding rows (length 0) are not written
++
++
++def test_graph_replay_native_padded_request(monkeypatch):
++    """Native [B, 4] under a graph with a padding request (all lengths 0, table row -1)."""
++    monkeypatch.delenv("VLLM_SM80_INDEXER_TORCH", raising=False)
++    case = make_paged_case(3, 4, [150000, 2000, 0], block_size=64)
++    ref = ref_paged(case)
++    long_lens = case["context_lens"].clone()
++    case["context_lens"][:2].fill_(1)
++    monkeypatch.setattr(sm80_indexer, "paged_mqa_logits", _no_reference)
++    dispatch_paged(case)
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        out = dispatch_paged(case)
++    case["context_lens"].copy_(long_lens)
++    g.replay()
++    torch.cuda.synchronize()
++    assert_valid_close(out, ref, row_lens(case))
++
++
++def test_gather_bf16_k_peak_memory():
++    """The prefill gather runs outside vLLM's memory profile: ~1M keys must not allocate
++    temporaries (the PyTorch version built ~560 B per key)."""
++    lens, bs = [400000, 0, 300000, 300001], 64
++    nblk = [(L + bs - 1) // bs for L in lens]
++    kv = torch.randn((sum(nblk) + 2, bs, D), device="cuda").to(torch.bfloat16)
++    perm = torch.randperm(kv.shape[0], device="cuda").to(torch.int32)
++    bt = torch.full((len(lens), max(nblk)), -1, dtype=torch.int32, device="cuda")
++    o = 0
++    for b, n in enumerate(nblk):
++        bt[b, :n] = perm[o:o + n]
++        o += n
++    cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int32, device="cuda")
++    T = int(cu[-1]) + 3
++    dst_k = torch.full((T, D), 7.0, dtype=torch.bfloat16, device="cuda")
++    dst_s = torch.zeros((T, 4), dtype=torch.uint8, device="cuda")
++    sm80_indexer.gather_bf16_k(kv, dst_k, dst_s, bt, cu)  # compile
++    torch.cuda.synchronize()
++    torch.cuda.reset_peak_memory_stats()
++    base = torch.cuda.memory_allocated()
++    sm80_indexer.gather_bf16_k(kv, dst_k, dst_s, bt, cu)
++    torch.cuda.synchronize()
++    assert torch.cuda.max_memory_allocated() - base <= 2 * 2**20
++    for b, L in enumerate(lens):
++        if L == 0:
++            continue
++        pos = torch.tensor([0, L // 2, L - 1], device="cuda")
++        want = kv[bt[b, pos // bs].long(), pos % bs]
++        assert torch.equal(dst_k[int(cu[b]) + pos], want)
++    assert (dst_k[int(cu[-1]):] == 7.0).all()
++    assert torch.equal(dst_s.view(torch.float32), torch.ones(T, 1, device="cuda"))
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index dcc7fc5839..4ba448f21e 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -653,6 +653,10 @@ def sparse_attn_indexer(
+     forward_context = get_forward_context()
+     attn_metadata = forward_context.attn_metadata
+     fp8_dtype = current_platform.fp8_dtype()
++    # SM80 patch: a BF16 indexer cache (sm_80 has no FP8 Triton type) gathers BF16 prefill keys.
++    bf16_cache = kv_cache.dtype == torch.bfloat16
++    if bf16_cache:
++        fp8_dtype = torch.bfloat16
+     fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
+     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+ 
+@@ -834,13 +838,18 @@ def sparse_attn_indexer(
+         # scale_fmt can be None, but the function expects str
+         assert scale_fmt is not None
+         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
+-        ops.indexer_k_quant_and_cache(
+-            k,
+-            kv_cache,
+-            slot_mapping_for_cache,
+-            quant_block_size,
+-            "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
+-        )
++        if bf16_cache:  # SM80 patch: indexer_k_quant_and_cache always writes FP8 bytes
++            from vllm.utils.sm80_indexer_triton import insert_k_bf16
++
++            insert_k_bf16(k, kv_cache, slot_mapping_for_cache)
++        else:
++            ops.indexer_k_quant_and_cache(
++                k,
++                kv_cache,
++                slot_mapping_for_cache,
++                quant_block_size,
++                "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
++            )
+     dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
+     if dense_mha_layer and should_skip_indexer_scoring(
+         attn_metadata.get(dense_mha_layer), forward_context.cudagraph_runtime_mode
+@@ -930,7 +939,12 @@ def sparse_attn_indexer(
+             assert chunk.local_cu_seq_lens is not None
+             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+-            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
++            if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0 and bf16_cache:
++                from vllm.utils.sm80_indexer import gather_bf16_k
++
++                gather_bf16_k(prefill_kv_cache, k_quant, k_scale, chunk.block_table,
++                              chunk.local_cu_seq_lens)
++            elif not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+                 ops.cp_gather_indexer_k_quant_cache(
+                     prefill_kv_cache,
+                     k_quant,
+@@ -1203,6 +1217,17 @@ def sparse_attn_indexer(
+                 padded_q_scale = pack_seq_triton(
+                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
+                 )
++            elif bf16_cache:
++                # SM80 patch: pad BF16 Q with 0, not -inf (-inf * 0 keys is NaN), and pad the
++                # weights the same way, so padded row b * next_n + j reads request b's token j
++                # weights rather than the flat token at that index.
++                padded_q_quant_decode_tokens = pack_seq_triton(
++                    q_quant[:num_decode_tokens], decode_lens, pad_value=0
++                )
++                weights = pack_seq_triton(
++                    weights[:num_decode_tokens], decode_lens, pad_value=0
++                ).reshape(-1, weights.shape[-1])
++                padded_q_scale = None
+             else:
+                 padded_q_quant_decode_tokens = pack_seq_triton(
+                     q_quant[:num_decode_tokens], decode_lens
+@@ -1593,6 +1618,10 @@ class SparseAttnIndexer(CustomOp):
+                     dtype=pack_dtype,
+                     pad_value=0 if use_fp4_cache else -float("inf"),
+                 )
++            else:
++                # SM80 patch: native next_n decode packs BF16 Q and FP32 weights (pad 0).
++                for dt in (torch.bfloat16, torch.float32):
++                    _PACK_SEQ_TRITON_KERNEL.register_warmup(dtype=dt, pad_value=0.0)
+             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+ 
+             if current_platform.is_rocm():
+diff --git a/vllm/utils/deep_gemm.py b/vllm/utils/deep_gemm.py
+index 5bfb502d3a..97be405faf 100644
+--- a/vllm/utils/deep_gemm.py
++++ b/vllm/utils/deep_gemm.py
+@@ -778,6 +778,11 @@ def fp8_fp4_mqa_logits(
+     from vllm.utils import sm80_indexer
+ 
+     if sm80_indexer.sm80_fallback():  # SM80 patch
++        if sm80_indexer.use_triton(kv[0]) and q[0].dtype == torch.bfloat16:
++            from vllm.utils.sm80_indexer_triton import mqa_logits_triton
++
++            return mqa_logits_triton(q[0], kv[0], kv[1], weights, cu_seqlen_ks, cu_seqlen_ke,
++                                     max_seqlen_k, logits_dtype)
+         return sm80_indexer.mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype)
+     _lazy_init()
+     if _fp8_fp4_mqa_logits_impl is None:
+@@ -898,6 +903,11 @@ def fp8_fp4_paged_mqa_logits(
+     from vllm.utils import sm80_indexer
+ 
+     if sm80_indexer.sm80_fallback():  # SM80 patch
++        if sm80_indexer.use_triton(kv_cache):
++            from vllm.utils.sm80_indexer_triton import paged_mqa_logits_triton
++
++            return paged_mqa_logits_triton(q[0], kv_cache, weights, context_lens, block_tables,
++                                           max_model_len, logits_dtype)
+         return sm80_indexer.paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
+                                              schedule_metadata, max_model_len, logits_dtype, indices)
+     _lazy_init()
+diff --git a/vllm/utils/sm80_indexer.py b/vllm/utils/sm80_indexer.py
+index f1b789ea7b..93434373e4 100644
+--- a/vllm/utils/sm80_indexer.py
++++ b/vllm/utils/sm80_indexer.py
+@@ -1,12 +1,35 @@
+ # SM80 patch: PyTorch versions of DeepGEMM's MQA-logits kernels for the sparse-attention
+ # indexer (DeepGEMM needs SM90+).  logits[i, j] = sum_h w[i, h] * relu(q[i, h] . k[j]).
++# The Triton kernels in sm80_indexer_triton.py serve BF16 keys; this file stays the reference
++# and the fallback (VLLM_SM80_INDEXER_TORCH=1, or keys the kernels don't take).
++import os
++
+ import torch
+ 
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
+ 
+ def sm80_fallback() -> bool:
+     return torch.cuda.is_available() and torch.cuda.get_device_capability() < (9, 0)
+ 
+ 
++def use_triton(keys: torch.Tensor) -> bool:
++    """True for BF16 keys the Triton kernels take: a paged cache (last dim 128 + 4) or ragged
++    prefill keys (last dim 128), unless VLLM_SM80_INDEXER_TORCH is set."""
++    if os.environ.get("VLLM_SM80_INDEXER_TORCH", "") not in ("", "0"):
++        return False
++    return keys.dtype == torch.bfloat16 and keys.shape[-1] in (128, 132)
++
++
++def gather_bf16_k(kv_cache, dst_k, dst_scale, block_table, cu_seq_lens) -> None:
++    """BF16 prefill-key gather (Triton, see sm80_indexer_triton.gather_bf16_k)."""
++    from vllm.utils.sm80_indexer_triton import gather_bf16_k as _gather
++
++    _gather(kv_cache, dst_k, dst_scale, block_table, cu_seq_lens)
++
++
+ def _deq_rows(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tensor:
+     k = values.float()
+     if scales is not None and scales.dtype == torch.float32:
+@@ -15,6 +38,8 @@ def _deq_rows(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tensor
+ 
+ 
+ def mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype=torch.float32):
++    logger.warning_once("SM80 indexer: PyTorch mqa_logits fallback (slow); q %s, keys %s",
++                        q[0].dtype, kv[0].dtype)
+     qv, _ = q
+     k = _deq_rows(*kv)
+     qf, w = qv.float(), weights.float()
+@@ -51,6 +76,8 @@ def _gather_k(kv_cache: torch.Tensor, blocks: torch.Tensor, head_dim: int) -> to
+ 
+ def paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_model_len,
+                      logits_dtype=torch.float32, indices=None):
++    logger.warning_once("SM80 indexer: PyTorch paged_mqa_logits fallback (slow); cache %s, row %d",
++                        kv_cache.dtype, kv_cache.shape[-1])
+     qv, _ = q
+     if qv.dim() == 3:  # varlen rows [R, H, D]
+         qv = qv[:, None]
+diff --git a/vllm/utils/sm80_indexer_triton.py b/vllm/utils/sm80_indexer_triton.py
+new file mode 100644
+index 0000000000..55f837cb7c
+--- /dev/null
++++ b/vllm/utils/sm80_indexer_triton.py
+@@ -0,0 +1,283 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# SM80 patch: Triton MQA-logits kernels for the sparse-attention indexer on a BF16 cache
++# (DeepGEMM's FP8 kernels need SM90+; Triton below sm_89 has no fp8e4nv).
++#   logits[m, n] = sum_h w[m, h] * relu(q[m, h] . k[n])
++# Decode: one program per (request, key tile, row group). The request's MTP rows x H heads are
++# stacked into 16-row BF16 tl.dots against the key tile (16 // H rows per group, so next_n 4 at
++# H = 4 reads each key once); lengths are read on the device, so there is no host sync and the
++# launch is CUDA-graph safe.
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++logger.info("SM80 indexer: Triton MQA-logits kernels (BF16 keys) in use")
++
++QROWS = 16
++_QROWS = tl.constexpr(QROWS)  # tl.dot needs M >= 16: next_n * H query rows, zero padded
++
++
++@triton.jit
++def _paged_mqa_logits_kernel(
++    Q, KV, W, Lens, Table, Out,
++    q_sb, q_sn, q_sh,
++    kv_s0, kv_s1,
++    w_sr, w_sh,
++    len_sb, len_sn,
++    t_sb,
++    out_sr,
++    max_blocks,
++    block_size,
++    NEXT_N: tl.constexpr,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    TILE: tl.constexpr,
++):
++    b = tl.program_id(0)
++    t = tl.program_id(1)
++    g = tl.program_id(2)
++    ROWS: tl.constexpr = _QROWS // HEADS
++    r = g * ROWS + tl.arange(0, ROWS)
++    r_ok = r < NEXT_N
++    lens = tl.load(Lens + b * len_sb + r * len_sn, mask=r_ok, other=0)
++    n0 = t * TILE
++    if n0 >= tl.max(lens, axis=0):
++        return
++    n = n0 + tl.arange(0, TILE)
++    n_ok = n < tl.max(lens, axis=0)
++    blk = n // block_size
++    phys = tl.load(Table + b * t_sb + blk, mask=n_ok & (blk < max_blocks), other=0)
++    phys = tl.maximum(phys, 0).to(tl.int64)
++    d = tl.arange(0, D)
++    k = tl.load(KV + phys[:, None] * kv_s0 + (n % block_size).to(tl.int64)[:, None] * kv_s1 + d[None, :],
++                mask=n_ok[:, None], other=0.0)
++    i = tl.arange(0, _QROWS)
++    qr = g * ROWS + i // HEADS
++    qh = i % HEADS
++    q_ok = qr < NEXT_N
++    q = tl.load(Q + b * q_sb + qr[:, None] * q_sn + qh[:, None] * q_sh + d[None, :],
++                mask=q_ok[:, None], other=0.0)
++    s = tl.dot(q, tl.trans(k), out_dtype=tl.float32)  # [16, TILE]
++    s = tl.maximum(s, 0.0)
++    w = tl.load(W + (b * NEXT_N + qr) * w_sr + qh * w_sh, mask=q_ok, other=0.0)
++    s = s * w[:, None]
++    lg = tl.sum(tl.reshape(s, (ROWS, HEADS, TILE)), axis=1)  # [ROWS, TILE]
++    row = b * NEXT_N + r
++    tl.store(Out + row.to(tl.int64)[:, None] * out_sr + n[None, :],
++             lg.to(Out.dtype.element_ty),
++             mask=r_ok[:, None] & (n[None, :] < lens[:, None]))
++
++
++def paged_mqa_logits_triton(
++    q: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    context_lens: torch.Tensor,
++    block_tables: torch.Tensor,
++    max_model_len: int,
++    logits_dtype: torch.dtype = torch.float32,
++    tile: int = 128,
++) -> torch.Tensor:
++    """q [B, next_n, H, D] (or varlen [R, H, D], next_n = 1); kv_cache [num_blocks, block_size, D]
++    or [num_blocks, block_size, D + 4] (or either with a size-1 head dim before the row) BF16, the
++    key being the first D elements (any 4-element tail is ignored); context_lens [B] or [B, next_n] int32;
++    block_tables [B, max_blocks] int32. Returns [B * next_n, max_model_len]; columns at or past a
++    row's length are not written."""
++    if q.dim() == 3:
++        q = q[:, None]
++    B, next_n, H, D = q.shape
++    assert kv_cache.dtype == torch.bfloat16, kv_cache.dtype
++    assert kv_cache.shape[-1] in (D, D + 4) and D & (D - 1) == 0, (kv_cache.shape, D)
++    assert QROWS % H == 0, H
++    assert kv_cache.stride(-1) == 1 and q.stride(-1) == 1
++    out = torch.empty((B * next_n, max_model_len), dtype=logits_dtype, device=q.device)
++    if B == 0:
++        return out
++    if context_lens.dim() == 2:
++        assert context_lens.shape == (B, next_n), context_lens.shape
++        len_sb, len_sn = context_lens.stride()
++    else:  # one length for all of a request's rows
++        len_sb, len_sn = context_lens.stride(0), 0
++    weights = weights.float() if weights.dtype != torch.float32 else weights
++    assert block_tables.stride(-1) == 1 or block_tables.shape[-1] == 1
++    grid = (B, triton.cdiv(max_model_len, tile), triton.cdiv(next_n, QROWS // H))
++    _paged_mqa_logits_kernel[grid](
++        q, kv_cache, weights, context_lens, block_tables, out,
++        q.stride(0), q.stride(1), q.stride(2),
++        kv_cache.stride(0), kv_cache.stride(1),
++        weights.stride(0), weights.stride(1),
++        len_sb, len_sn,
++        block_tables.stride(0),
++        out.stride(0),
++        block_tables.shape[1],
++        kv_cache.shape[1],
++        NEXT_N=next_n, HEADS=H, D=D, TILE=tile,
++        num_warps=4, num_stages=2,
++    )
++    return out
++
++
++@triton.jit
++def _mqa_logits_kernel(
++    Q, K, KS, W, Ks, Ke, Out,
++    q_sm, q_sh,
++    k_sn,
++    w_sm, w_sh,
++    out_sm,
++    M, N, width,
++    HAS_SCALE: tl.constexpr,
++    BM: tl.constexpr,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    TILE: tl.constexpr,
++):
++    pm = tl.program_id(0)
++    pt = tl.program_id(1)
++    nt = tl.num_programs(1)
++    m = pm * BM + tl.arange(0, BM)
++    m_ok = m < M
++    ks = tl.load(Ks + m, mask=m_ok, other=0)
++    ke = tl.load(Ke + m, mask=m_ok, other=0)
++    ke = tl.minimum(ke, N)
++    ks_lo = tl.min(tl.where(m_ok & (ke > ks), ks, N), axis=0)
++    ke_hi = tl.max(tl.where(m_ok, ke, 0), axis=0)
++    i = tl.arange(0, BM * HEADS)
++    qm = pm * BM + i // HEADS
++    qh = i % HEADS
++    q_ok = qm < M
++    d = tl.arange(0, D)
++    q = tl.load(Q + qm.to(tl.int64)[:, None] * q_sm + qh[:, None] * q_sh + d[None, :],
++                mask=q_ok[:, None], other=0.0)
++    w = tl.load(W + qm.to(tl.int64) * w_sm + qh * w_sh, mask=q_ok, other=0.0)
++    for n0 in range(ks_lo + pt * TILE, ke_hi, nt * TILE):
++        n = n0 + tl.arange(0, TILE)
++        n_ok = n < ke_hi
++        k = tl.load(K + n.to(tl.int64)[:, None] * k_sn + d[None, :], mask=n_ok[:, None], other=0.0)
++        s = tl.dot(q, tl.trans(k), out_dtype=tl.float32)  # [BM * H, TILE]
++        if HAS_SCALE:
++            s = s * tl.load(KS + n, mask=n_ok, other=0.0)[None, :]
++        s = tl.maximum(s, 0.0) * w[:, None]
++        lg = tl.sum(tl.reshape(s, (BM, HEADS, TILE)), axis=1)  # [BM, TILE]
++        col = n[None, :] - ks[:, None]
++        ok = m_ok[:, None] & (n[None, :] >= ks[:, None]) & (n[None, :] < ke[:, None]) & (col < width)
++        tl.store(Out + m.to(tl.int64)[:, None] * out_sm + col, lg.to(Out.dtype.element_ty), mask=ok)
++
++
++def mqa_logits_triton(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    k_scales: torch.Tensor | None,
++    weights: torch.Tensor,
++    cu_seqlen_ks: torch.Tensor,
++    cu_seqlen_ke: torch.Tensor,
++    max_seqlen_k: int,
++    logits_dtype: torch.dtype = torch.float32,
++    block_m: int = 16,
++    tile: int = 128,
++) -> torch.Tensor:
++    """Ragged prefill: q [M, H, D] BF16, k [N, D] BF16 (first D elements of each row), weights
++    [M, H], ks/ke [M] int32. Returns [M, max_seqlen_k]: column j of row m is key ks[m] + j for
++    j < ke[m] - ks[m]; the rest is not written. An FP32 k_scales [N] multiplies key n's score
++    (other scale dtypes are ignored, as in the reference)."""
++    M, H, D = q.shape
++    assert k.dtype == torch.bfloat16 and q.dtype == torch.bfloat16, (k.dtype, q.dtype)
++    assert k.shape[-1] in (D, D + 4) and D & (D - 1) == 0, (k.shape, D)
++    assert QROWS % H == 0 and q.stride(-1) == 1 and k.stride(-1) == 1
++    k = k.reshape(k.shape[0], -1) if k.dim() > 2 else k
++    out = torch.empty((M, max_seqlen_k), dtype=logits_dtype, device=q.device)
++    N = k.shape[0]
++    if M == 0 or N == 0 or max_seqlen_k == 0:
++        return out
++    has_scale = k_scales is not None and k_scales.dtype == torch.float32
++    ksc = k_scales.reshape(-1).contiguous() if has_scale else k
++    weights = weights.float() if weights.dtype != torch.float32 else weights
++    bm = max(block_m, QROWS // H)
++    grid = (triton.cdiv(M, bm), triton.cdiv(max_seqlen_k, tile))
++    _mqa_logits_kernel[grid](
++        q, k, ksc, weights, cu_seqlen_ks, cu_seqlen_ke, out,
++        q.stride(0), q.stride(1),
++        k.stride(0),
++        weights.stride(0), weights.stride(1),
++        out.stride(0),
++        M, N, max_seqlen_k,
++        HAS_SCALE=has_scale, BM=bm, HEADS=H, D=D, TILE=tile,
++        num_warps=4, num_stages=2,
++    )
++    return out
++
++
++@triton.jit
++def _gather_bf16_k_kernel(Cache, Table, Cu, DstK, DstS, c_s0, c_s1, t_sb, max_blocks, num_reqs, steps,
++                          dk_st, ds_st, block_size, T, D: tl.constexpr, TOK: tl.constexpr):
++    tok = tl.program_id(0) * TOK + tl.arange(0, TOK)
++    t_ok = tok < T
++    tl.store(DstS + tok.to(tl.int64) * ds_st, tl.full((TOK,), 1.0, tl.float32), mask=t_ok)
++    total = tl.load(Cu + num_reqs)
++    live = t_ok & (tok < total)
++    lo = tl.zeros((TOK,), tl.int32)  # request b: cu[b] <= tok < cu[b + 1], binary search
++    hi = tl.full((TOK,), num_reqs, tl.int32)
++    for _ in range(steps):
++        mid = (lo + hi) // 2
++        go_right = tl.load(Cu + mid + 1, mask=live, other=0) <= tok
++        lo = tl.where(go_right, mid + 1, lo)
++        hi = tl.where(go_right, hi, mid)
++    b = tl.minimum(lo, num_reqs - 1)
++    pos = tok - tl.load(Cu + b, mask=live, other=0)
++    blk = pos // block_size
++    phys = tl.load(Table + b.to(tl.int64) * t_sb + blk, mask=live & (blk < max_blocks), other=0)
++    phys = tl.maximum(phys, 0).to(tl.int64)
++    d = tl.arange(0, D)
++    row = tl.load(Cache + phys[:, None] * c_s0 + (pos % block_size).to(tl.int64)[:, None] * c_s1 + d[None, :],
++                  mask=live[:, None], other=0.0)
++    tl.store(DstK + tok.to(tl.int64)[:, None] * dk_st + d[None, :], row, mask=live[:, None])
++
++
++def gather_bf16_k(kv_cache: torch.Tensor, dst_k: torch.Tensor, dst_scale: torch.Tensor,
++                  block_table: torch.Tensor, cu_seq_lens: torch.Tensor) -> None:
++    """BF16 counterpart of ops.cp_gather_indexer_k_quant_cache for the prefill indexer (that kernel
++    copies the FP8 byte layout and garbles a BF16 cache). Token t of request b (cu_seq_lens[b] <= t <
++    cu_seq_lens[b+1]) gets the first D elements of its key; every dst_scale row gets 1.0 (FP32 bytes)
++    so the scaled-logits path is a no-op. Rows of dst_k past cu_seq_lens[-1] (an allocation upper
++    bound) are left as they are. No host sync and no temporaries: this runs outside vLLM's memory
++    profile, where per-key PyTorch temporaries (~560 B a key) could OOM a full card."""
++    T, D = dst_k.shape
++    if T == 0:
++        return
++    c = kv_cache.reshape(kv_cache.shape[0], kv_cache.shape[1], -1)
++    assert c.dtype == torch.bfloat16 and dst_k.dtype == torch.bfloat16 and c.shape[-1] >= D, (c.dtype, c.shape)
++    assert c.stride(-1) == 1 and dst_k.stride(-1) == 1 and cu_seq_lens.is_contiguous()
++    assert block_table.stride(-1) == 1 or block_table.shape[-1] == 1
++    ds = dst_scale.view(torch.float32)
++    num_reqs = cu_seq_lens.shape[0] - 1
++    tok = 16
++    _gather_bf16_k_kernel[(triton.cdiv(T, tok),)](
++        c, block_table, cu_seq_lens, dst_k, ds, c.stride(0), c.stride(1), block_table.stride(0),
++        block_table.shape[1], num_reqs, max(1, num_reqs).bit_length(), dst_k.stride(0), ds.stride(0),
++        c.shape[1], T, D=D, TOK=tok, num_warps=4)
++
++
++@triton.jit
++def _insert_k_bf16_kernel(K, Cache, Slots, k_st, c_s0, c_s1, block_size, D: tl.constexpr):
++    t = tl.program_id(0)
++    slot = tl.load(Slots + t).to(tl.int64)
++    if slot < 0:
++        return
++    d = tl.arange(0, D)
++    row = tl.load(K + t.to(tl.int64) * k_st + d)
++    tl.store(Cache + (slot // block_size) * c_s0 + (slot % block_size) * c_s1 + d, row)
++
++
++def insert_k_bf16(k: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor) -> None:
++    """Write indexer keys k [T, D] into a BF16 paged cache [num_blocks, block_size, D (+ 4)] at
++    slot = block * block_size + offset; negative slots are padding and skipped. ops.indexer_k_
++    quant_and_cache always writes the FP8 layout, which garbles a BF16 cache. Graph safe."""
++    T, D = k.shape
++    assert kv_cache.dtype == torch.bfloat16 and kv_cache.shape[-1] in (D, D + 4), (kv_cache.dtype, kv_cache.shape)
++    assert k.stride(-1) == 1 and kv_cache.stride(-1) == 1
++    if T == 0:
++        return
++    k = k.to(torch.bfloat16)
++    _insert_k_bf16_kernel[(T,)](k, kv_cache, slot_mapping, k.stride(0), kv_cache.stride(0), kv_cache.stride(1),
++                                kv_cache.shape[1], D=D, num_warps=1)
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index fe25f83d52..ebf4fa77b5 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -984,6 +984,12 @@ def _supports_native_decode(next_n: int) -> bool:
+         return True
+     if current_platform.is_device_capability_family(90):
+         return native_next_n_supported(next_n)
++    # SM80 patch: the sm_80 indexer kernels (vllm.utils.sm80_indexer_triton, and the PyTorch
++    # reference) take any next_n, stacking a request's MTP rows into one key pass.
++    from vllm.utils.sm80_indexer import sm80_fallback
++
++    if current_platform.is_device_capability_family(80) and sm80_fallback():
++        return True
+     return next_n in (1, 2)
+ 
+ 
+-- 
+2.43.0
+
