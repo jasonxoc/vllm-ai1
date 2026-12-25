@@ -1,0 +1,35 @@
+From 2c7cd1e449456d573be21249148062242ab90982 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Fri, 25 Dec 2026 07:19:37 +0000
+Subject: [PATCH] scheduler: VLLM_MIXED_PREFILL_CHUNK after upstream #58947
+ (skipped_waiting is step-local)
+
+Patch 0011 counted self.skipped_waiting, which #58947 removed; any non-zero
+VLLM_MIXED_PREFILL_CHUNK crashed the engine with AttributeError. Skipped
+requests are re-queued into self.waiting each step, so count self.waiting.
+---
+ vllm/v1/core/sched/scheduler.py | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index bc7118b83e..16b01baabf 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -928,10 +928,10 @@ class Scheduler(SchedulerInterface):
+         self.step_prefill_left = None
+         self.step_prefill_cap = 0
+         if self.mixed_prefill_chunk and any(not r.is_prefill_chunk for r in self.running):
+-            awaiting = (
+-                sum(1 for r in self.running if r.is_prefill_chunk)
+-                + len(self.waiting)
+-                + len(self.skipped_waiting)
++            # Upstream #58947 made skipped-waiting requests step-local (re-queued into
++            # self.waiting at the end of each step), so self.waiting counts them here.
++            awaiting = sum(1 for r in self.running if r.is_prefill_chunk) + len(
++                self.waiting
+             )
+             self.step_prefill_left = min(
+                 self.mixed_prefill_chunk * max(1, awaiting),
+-- 
+2.43.0
+
