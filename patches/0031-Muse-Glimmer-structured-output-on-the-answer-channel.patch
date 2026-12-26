@@ -1,0 +1,122 @@
+From 8f950db1665d629a959b42407477153350b26b6c Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Sat, 26 Dec 2026 01:08:50 +0000
+Subject: [PATCH 31/31] Muse Glimmer: structured output on the answer channel
+ (VLLM_MUSE_SO_ON_USER_CHANNEL, VLLM_CHAT_TEMPLATE_RESPONSE_FORMAT)
+
+response_format json_schema was silently ignored for muse_glimmer: the Muse reasoning
+parser's is_reasoning_end() only fires when a tool channel opens, and vLLM applies the
+grammar only after reasoning ends. Both flags default off.
+
+- VLLM_MUSE_SO_ON_USER_CHANNEL=1: the structured-output manager uses a separate
+  MuseStructuredOutputReasoner that ends "reasoning" once the current turn opens
+  `<|start|>assistant to=user|final<|message|>`, so only the answer body is constrained.
+  The serving parser (content/reasoning/tool split) is unchanged.
+- VLLM_CHAT_TEMPLATE_RESPONSE_FORMAT=1: pass response_format to the chat template (the HF
+  renderer didn't), so the template's schema hint renders.
+
+12/12 strict json_schema responses valid with DFlash k=7 (stream and non-stream, effort
+xhigh and low); no 500s. Named tool_choice is still not enforced (needs an ATEM grammar).
+---
+ vllm/reasoning/muse_reasoning_parser.py | 42 +++++++++++++++++++++++++
+ vllm/renderers/params.py                | 12 +++++++
+ vllm/v1/structured_output/__init__.py   | 10 ++++++
+ 3 files changed, 64 insertions(+)
+
+diff --git a/vllm/reasoning/muse_reasoning_parser.py b/vllm/reasoning/muse_reasoning_parser.py
+index 6fe600ff9f..a57dce51b3 100644
+--- a/vllm/reasoning/muse_reasoning_parser.py
++++ b/vllm/reasoning/muse_reasoning_parser.py
+@@ -458,3 +458,45 @@ class MuseReasoningParser(ReasoningParser):
+         if content_delta:
+             return DeltaMessage(content=content_delta)
+         return None
++
++
++class MuseStructuredOutputReasoner(MuseReasoningParser):
++    """Reasoning-end test for the structured-output gate only (VLLM_MUSE_SO_ON_USER_CHANNEL=1).
++
++    The serving parser above deliberately ends "reasoning" only at a tool channel, so the
++    grammar never starts for a `to=user` answer and json_schema is not enforced. This
++    variant also ends it once the current turn has just opened a `to=user` (or `to=final`)
++    channel, so only the answer body is constrained. It decodes a short tail only (the
++    gate latches after the first True), so long prompts stay cheap.
++    """
++
++    _TAIL_TOKENS = 48
++    _SO_RECIPIENTS = ("user", "final")
++
++    def _opened_answer_channel(self, input_ids: Sequence[int]) -> bool:
++        ids = list(input_ids[-self._TAIL_TOKENS :])
++        if not ids:
++            return False
++        try:
++            tail = self.model_tokenizer.decode(ids)
++        except Exception:
++            return False
++        if not tail.endswith("<|message|>"):
++            return False
++        start = tail.rfind(_ASSISTANT_TURN_OPEN)
++        if start == -1:
++            return False
++        header = tail[start + len(_ASSISTANT_TURN_OPEN) :]
++        m = _CHANNEL_HEADER_RE.search(header)
++        return m is not None and m.group("recipient") in self._SO_RECIPIENTS
++
++    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
++        # The prompt ends with the bare generation header, never with an answer
++        # channel, so this is False at request start and True right after the model
++        # emits `<|start|>assistant to=user<|message|>`.
++        return self._opened_answer_channel(input_ids)
++
++    def is_reasoning_end_streaming(
++        self, input_ids: Sequence[int], delta_ids: Iterable[int]
++    ) -> bool:
++        return self._opened_answer_channel(input_ids)
+diff --git a/vllm/renderers/params.py b/vllm/renderers/params.py
+index 3e0501404c..08021c8f66 100644
+--- a/vllm/renderers/params.py
++++ b/vllm/renderers/params.py
+@@ -180,6 +180,18 @@ class ChatParams(_BaseChatParams):
+             unset_values=(None,),
+         )
+         kwargs["return_dict"] = False
++        # VLLM_CHAT_TEMPLATE_RESPONSE_FORMAT=1 (default off): expose the request's
++        # response_format to the chat template (Muse Glimmer renders a json_schema hint
++        # into its system message). Templates that don't reference it never see it.
++        if (
++            self.response_format is not None
++            and "response_format" not in kwargs
++            and __import__("os").environ.get("VLLM_CHAT_TEMPLATE_RESPONSE_FORMAT") == "1"
++        ):
++            rf = self.response_format
++            if hasattr(rf, "model_dump"):
++                rf = rf.model_dump(mode="json", by_alias=True, exclude_none=True)
++            kwargs["response_format"] = rf
+         return kwargs
+ 
+     @property
+diff --git a/vllm/v1/structured_output/__init__.py b/vllm/v1/structured_output/__init__.py
+index 950b07d0d7..9026625c72 100644
+--- a/vllm/v1/structured_output/__init__.py
++++ b/vllm/v1/structured_output/__init__.py
+@@ -108,6 +108,16 @@ class StructuredOutputManager:
+                 self.reasoner_cls = ReasoningParserManager.get_reasoning_parser(
+                     reasoning_parser
+                 )
++                # VLLM_MUSE_SO_ON_USER_CHANNEL=1 (default off): for the Muse parsers,
++                # gate the grammar on the answer channel instead of a tool channel.
++                if __import__("os").environ.get("VLLM_MUSE_SO_ON_USER_CHANNEL") == "1":
++                    from vllm.reasoning.muse_reasoning_parser import (
++                        MuseReasoningParser,
++                        MuseStructuredOutputReasoner,
++                    )
++
++                    if issubclass(self.reasoner_cls, MuseReasoningParser):
++                        self.reasoner_cls = MuseStructuredOutputReasoner
+ 
+         self.enable_in_reasoning = (
+             self.vllm_config.structured_outputs_config.enable_in_reasoning
+-- 
+2.43.0
+
