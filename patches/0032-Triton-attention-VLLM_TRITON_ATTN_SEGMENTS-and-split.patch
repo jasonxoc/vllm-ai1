@@ -1,0 +1,115 @@
+From b12d56b29af0e194a012d59d20fa5dd9b35635c7 Mon Sep 17 00:00:00 2001
+From: Jason <jasonxoc@gmail.com>
+Date: Sat, 26 Dec 2026 23:06:36 +0000
+Subject: [PATCH] Triton attention: VLLM_TRITON_ATTN_SEGMENTS and split-KV
+ decode tile/warps/stages
+
+VLLM_TRITON_ATTN_SEGMENTS sets the softmax segment count for the batches that
+VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS selects (default 64, unchanged).
+VLLM_TRITON_ATTN_DECODE_TILE/_WARPS/_STAGES override the 3D (split-KV) decode
+launch for q=1 batches (0 = built-in choice, unchanged). The builder logs the
+segment count once.
+
+sm_80 (ai0 CMP 170HX), gpt-oss-120b, head 64, 150k context, one layer:
+8 KV heads, 64 segments: tile 16 301 us (1.0 TB/s), tile 64 + 2 stages 175 us
+(1.75 TB/s); 4 KV heads (TP2): 64 seg tile 16 256 us, 128 seg tile 64 + 2
+stages 92 us. Engine decode at 150k: 92.8 -> 114.6 t/s on one card,
+135 -> 157 t/s TP2. Short-prompt decode unchanged.
+---
+ vllm/envs.py                                  | 20 +++++++++++++++++++
+ vllm/v1/attention/backends/triton_attn.py     |  7 ++++++-
+ .../attention/ops/triton_unified_attention.py | 15 ++++++++++++++
+ 3 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index af96fd1645..0034e0059a 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -212,6 +212,10 @@ if TYPE_CHECKING:
+     VLLM_MARLIN_REPACK_STAGED: bool = False
+     VLLM_THIN_GEMM: bool = False
+     VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS: int = -1
++    VLLM_TRITON_ATTN_SEGMENTS: int = 64
++    VLLM_TRITON_ATTN_DECODE_TILE: int = 0
++    VLLM_TRITON_ATTN_DECODE_WARPS: int = 0
++    VLLM_TRITON_ATTN_DECODE_STAGES: int = 0
+     VLLM_SM80_TUNING_FILE: str | None = None
+     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
+     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
+@@ -1766,6 +1770,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS": lambda: int(
+         os.environ.get("VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS", "-1")
+     ),
++    # Segment count used by VLLM_TRITON_ATTN_64_SEGMENTS_MAX_SEQS batches (a power
++    # of two >= 32; default 64). More segments split one long sequence over more SMs.
++    "VLLM_TRITON_ATTN_SEGMENTS": lambda: int(
++        os.environ.get("VLLM_TRITON_ATTN_SEGMENTS", "64")
++    ),
++    # Triton attention split-KV decode launch overrides (0 = built-in choice):
++    # KV tokens per tile (power of two), num_warps, num_stages.
++    "VLLM_TRITON_ATTN_DECODE_TILE": lambda: int(
++        os.environ.get("VLLM_TRITON_ATTN_DECODE_TILE", "0")
++    ),
++    "VLLM_TRITON_ATTN_DECODE_WARPS": lambda: int(
++        os.environ.get("VLLM_TRITON_ATTN_DECODE_WARPS", "0")
++    ),
++    "VLLM_TRITON_ATTN_DECODE_STAGES": lambda: int(
++        os.environ.get("VLLM_TRITON_ATTN_DECODE_STAGES", "0")
++    ),
+     # Override for the sm_80 tuning table (vllm/sm80/tuning/<card>.toml).
+     "VLLM_SM80_TUNING_FILE": lambda: os.environ.get("VLLM_SM80_TUNING_FILE") or None,
+     # Whether to use atomicAdd reduce in gptq/awq marlin kernel.
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+index 58d011fb5a..4abfdac335 100644
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -191,7 +191,12 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
+         )
+         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+         if self.max_seqs_64_segments > 0:
+-            self.num_par_softmax_segments = 64
++            self.num_par_softmax_segments = envs.VLLM_TRITON_ATTN_SEGMENTS
++            logger.info_once(
++                "Triton attention: %d softmax segments for batches of up to %d requests",
++                self.num_par_softmax_segments,
++                self.max_seqs_64_segments,
++            )
+             # build() reuses this scratch at 16 segments with proportionally more rows.
+             max_num_tokens_3d = max(
+                 min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
+diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 59733e35cb..99fccd1344 100644
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -992,6 +992,11 @@ def _is_gemma4_swa(head_size: int, sliding_window: int) -> bool:
+     return head_size == 256 and sliding_window in (512, 1024)
+ 
+ 
++_DECODE_TILE = envs.VLLM_TRITON_ATTN_DECODE_TILE
++_DECODE_WARPS = envs.VLLM_TRITON_ATTN_DECODE_WARPS
++_DECODE_STAGES = envs.VLLM_TRITON_ATTN_DECODE_STAGES
++
++
+ def _get_tile_size(
+     head_size: int,
+     sliding_window: int,
+@@ -1680,6 +1685,16 @@ def unified_attention(
+         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+         tile_size = TILE_SIZE_DECODE
+ 
++    # Opt-in split-KV decode launch (VLLM_TRITON_ATTN_DECODE_TILE/_WARPS/_STAGES).
++    # sm_80, head 64, 150k context: tile 64 + 2 stages reads the KV at ~1.7 TB/s
++    # against ~0.6-1.0 TB/s for the default 16-token tile.
++    if use_3d and max_seqlen_q == 1 and not use_td:
++        if _DECODE_TILE > 0:
++            TILE_SIZE_DECODE = tile_size = _DECODE_TILE
++        if _DECODE_WARPS > 0:
++            launch_num_warps = _DECODE_WARPS
++        if _DECODE_STAGES > 0:
++            launch_num_stages = _DECODE_STAGES
+     launch_kwargs: dict[str, int] = {}
+     # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
+     # the default 4 warps: up to 196 registers per thread leave two CTAs per
+-- 
+2.43.0
+
